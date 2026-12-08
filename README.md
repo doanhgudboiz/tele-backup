@@ -20,6 +20,13 @@ Lỡ hỏng ổ, mất máy hay xoá nhầm thì file vẫn còn trên Telegram.
    - bản backup được **chuyển sang topic** của category và xoá khỏi "Cần phân loại"
 
 **File bạn tự bỏ vào folder category** → gửi thẳng lên topic đó, không hỏi.
+
+**Thêm thư mục mới** (vừa có folder trên máy vừa có topic trên Telegram), 3 cách:
+- Trên Telegram gõ `/new Tên` (muốn có icon thì gõ emoji trước, vd `/new 🏖 Du lịch`)
+- Bấm **➕ Thư mục mới** trên file đang chờ phân loại → trả lời tin nhắn của bot bằng tên → file được xếp luôn vào thư mục mới
+- Trên máy tạo folder mới trong `TeleBackup` (vd `TeleBackup\Du lịch`) → sau khoảng 1–2 phút tool tự tạo topic và backup file bên trong
+
+Thư mục mới được ghi luôn vào `config.ini`. Gõ `/list` để xem các thư mục đang có, `/help` để xem lệnh.
 **File mới trong `watch_dirs`** (vd Documents) → gửi lên topic **🗂 Chung**.
 
 Mỗi file đã backup có nút **📂 Mở trên máy**: bấm trên Telegram là máy tính mở đúng thư mục và chọn sẵn file.
@@ -59,16 +66,16 @@ auto = *.docx *.xlsx *.pptx        ; tự xếp, không hỏi (tuỳ chọn)
 [category: Ảnh gia đình]
 icon = 👨‍👩‍👧
 ```
+`chat_id` cứ để trống: lần chạy đầu tool tự tìm nhóm đã bật Topics mà bot đang ở và ghi luôn vào `config.ini`.
 Rồi chạy:
 ```bash
-python backup.py --get-chat-id   # in id của nhóm (dạng -100…) → dán vào chat_id
-python backup.py --test          # bot tạo topic cho từng category + nhắn thử
+python backup.py --test          # tự tìm chat_id, tạo topic cho từng category + nhắn thử
 python backup.py                 # chạy (Ctrl+C để dừng)
 ```
 > Windows: gõ `python` không được thì dùng `py`.
 
 ### 4. Cho chạy ngầm mỗi khi bật máy
-**Windows:** nhấp đúp `install_autostart_windows.bat` (gỡ: `uninstall_autostart_windows.bat`).
+**Windows:** nhấp đúp `install_autostart_windows.bat` (gỡ: `uninstall_autostart_windows.bat`). Cập nhật code xong thì chạy lại file này để khởi động lại tool.
 
 **Ubuntu:**
 ```bash
@@ -93,6 +100,8 @@ journalctl --user -u tele-backup -f              # xem log
 | `python backup.py --get-chat-id` | Lấy chat_id |
 | `python backup.py --upload-existing` | Với thư mục chưa quét lần nào: gửi luôn file đang có |
 | `python join_parts.py <thư mục>` | Ghép file bị cắt nhiều phần |
+| `/new Tên` (trên Telegram) | Tạo thư mục mới: folder trên máy + topic |
+| `/list` (trên Telegram) | Xem các thư mục |
 
 ## Kiểm tra "file đã có trên máy chưa" hoạt động thế nào
 Tool nhớ kích thước của mọi file trong `inbox_dirs`, `watch_dirs`, các folder category và `index_dirs`.

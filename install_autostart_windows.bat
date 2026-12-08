@@ -41,11 +41,13 @@ if errorlevel 1 (
   exit /b 1
 )
 
-rem --- Chay luon bay gio (an cua so) ---
+rem --- Tat ban dang chay (neu co) roi chay ban moi, an cua so ---
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like ('*' + '%~dp0' + 'backup.py*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
 start "" "%PYW%" "%~dp0backup.py"
 
 echo.
 echo [OK] Xong! tele-backup dang chay ngam va se tu chay moi khi bat may.
 echo      Log: %~dp0tele-backup.log
+echo      Cap nhat code xong thi chay lai file nay de khoi dong lai.
 echo      Go bo: chay uninstall_autostart_windows.bat
 pause

@@ -121,6 +121,7 @@ class Config:
     exclude_dirs: list
     first_run: str
     upload_modified: bool
+    auto_categories: bool
     scan_interval: int
     settle_seconds: int
     part_mb: float
@@ -135,7 +136,47 @@ def _lines(value: str) -> list:
             if s.strip() and not s.strip().startswith(("#", ";"))]
 
 
+_KNOWN_FOLDERS = {   # Windows: vị trí thật của các thư mục này (có thể đã bị OneDrive dời đi)
+    "desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
+    "documents": "FDD39AD0-238F-46AF-ADB4-6C85480369C7",
+    "downloads": "374DE290-123F-4565-9164-39C4925E467B",
+    "pictures": "33E28130-4E1E-4676-835A-98395C3BC3BB",
+    "music": "4BD8D571-6D19-48D3-BE97-422220080E43",
+    "videos": "18989B1D-99B5-455B-841C-AB7C74E4DDFC",
+}
+
+
+def _known_folder(name: str):
+    if os.name != "nt" or name.lower() not in _KNOWN_FOLDERS:
+        return None
+    try:
+        import ctypes
+        import uuid
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                        ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+        u = uuid.UUID(_KNOWN_FOLDERS[name.lower()])
+        guid = GUID(u.fields[0], u.fields[1], u.fields[2], (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+        out = ctypes.c_wchar_p()
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(out)):
+            return None
+        try:
+            return Path(out.value)
+        finally:
+            ctypes.windll.ole32.CoTaskMemFree(out)
+    except Exception:
+        return None
+
+
 def _expand_dir(raw: str) -> Path:
+    m = re.fullmatch(r"~[/\\]([^/\\]+)([/\\].*)?", raw.strip())
+    if m:
+        kf = _known_folder(m.group(1))
+        if kf:
+            return Path(str(kf) + (m.group(2) or "").replace("/", "\\"))
     p = Path(os.path.abspath(os.path.expandvars(os.path.expanduser(raw))))
     if p.exists():
         return p
@@ -207,6 +248,7 @@ def load_config(path: Path) -> Config:
         exclude_dirs=[x.lower() for x in _lines(b.get("exclude_dirs", fallback=""))],
         first_run=b.get("first_run", fallback="baseline").strip().lower(),
         upload_modified=b.getboolean("upload_modified", fallback=True),
+        auto_categories=b.getboolean("auto_categories", fallback=True),
         scan_interval=max(5, b.getint("scan_interval", fallback=60)),
         settle_seconds=max(0, b.getint("settle_seconds", fallback=30)),
         part_mb=b.getfloat("part_mb", fallback=49),
@@ -282,9 +324,10 @@ class Telegram:
             except (ValueError, OSError):
                 return {"ok": False, "error_code": e.code, "description": str(e.reason)}
 
-    def call(self, method, payload=None, *, file=None, tries=4, timeout=60):
+    def call(self, method, payload=None, *, file=None, tries=4, timeout=60, strict=True):
         """Gọi Bot API, tự thử lại khi mất mạng / bị giới hạn tốc độ.
-        file = (tên_field, tên_file, bytes) để upload."""
+        file = (tên_field, tên_file, bytes) để upload.
+        strict=False: lỗi 'chat not found' chỉ là TelegramError thường (dùng khi dò chat)."""
         delay = 3
         err = "?"
         for attempt in range(1, tries + 1):
@@ -311,7 +354,8 @@ class Telegram:
                     continue
                 if code in (401, 404):
                     raise TelegramFatal(f"bot_token sai ({err}). Kiểm tra lại config.ini.")
-                if re.search(r"chat not found|bot was blocked|bot was kicked|bot is not a member", desc, re.I):
+                if strict and re.search(r"chat not found|bot was blocked|bot was kicked|bot is not a member",
+                                        desc, re.I):
                     raise TelegramFatal(f"{err}\n→ Kiểm tra chat_id; bot phải ở trong nhóm/chat đó "
                                         f"(chat riêng thì bấm Start với bot).")
                 if 400 <= code < 500:
@@ -323,13 +367,15 @@ class Telegram:
         raise NetworkError(err)
 
     # --- các hàm tiện dụng ---
-    def send_message(self, text, chat=None, thread=None, buttons=None):
+    def send_message(self, text, chat=None, thread=None, buttons=None, markup=None):
         p = {"chat_id": chat or self.cfg.chat_id, "text": text[:4000],
              "disable_notification": self.cfg.silent, "link_preview_options": {"is_disabled": True}}
         if thread:
             p["message_thread_id"] = thread
         if buttons:
             p["reply_markup"] = _kb(buttons)
+        if markup:
+            p["reply_markup"] = markup
         return self.call("sendMessage", p)
 
     def notify(self, text: str):
@@ -515,6 +561,10 @@ class State:
     def drop_question(self, qid):
         self.db.execute("DELETE FROM questions WHERE id=?", (qid,))
         self.db.commit()
+
+    def open_classify_questions(self):
+        return [self._q(r) for r in self.db.execute(
+            f"SELECT {','.join(Q_COLS)} FROM questions WHERE status='open' AND kind='classify'").fetchall()]
 
     def open_questions(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM questions WHERE status='open'").fetchone()[0]
@@ -786,8 +836,41 @@ def kb_classify(qid, cats, sha):
     if row:
         rows.append(row)
     rows.append([_btn("📌 Để nguyên chỗ cũ", f"k:{qid}"), _btn("🚫 Không backup", f"s:{qid}")])
-    rows.append([_btn("📂 Mở trên máy", f"o:{sha[:24]}")])
+    rows.append([_btn("➕ Thư mục mới", f"n:{qid}"), _btn("📂 Mở trên máy", f"o:{sha[:24]}")])
     return rows
+
+
+NAME_BAD = re.compile(r'[<>:"/\\|?*\[\]\x00-\x1f]')
+DEFAULT_FOLDER_NAMES = re.compile(
+    r"(?i)^(new folder|nouveau dossier|neuer ordner|nueva carpeta|nuova cartella|thư mục mới)( \(\d+\))?$")
+HELP_TEXT = (
+    "🤖 tele-backup — các lệnh:\n"
+    "/new Tên — tạo thư mục mới (folder trên máy + topic ở đây). Muốn có icon thì gõ emoji trước, "
+    "vd: /new 🏖 Du lịch\n"
+    "/list — xem các thư mục đang có\n"
+    "Trên máy: tạo folder mới trong thư mục TeleBackup là tự có topic mới.\n"
+    "File chờ phân loại có nút ➕ Thư mục mới để tạo thư mục và xếp file vào luôn.")
+BOT_COMMANDS = [{"command": "new", "description": "Tạo thư mục mới (folder trên máy + topic)"},
+                {"command": "list", "description": "Xem các thư mục / category"},
+                {"command": "help", "description": "Hướng dẫn"}]
+
+
+def parse_category_text(text: str):
+    """'🏖 Du lịch' → ('🏖', 'Du lịch'); 'Du lịch' → ('📁', 'Du lịch')."""
+    text = " ".join(text.split())
+    parts = text.split(" ", 1)
+    if len(parts) == 2 and not any(ch.isalnum() for ch in parts[0]):
+        return parts[0], parts[1].strip()
+    return "📁", text
+
+
+def register_commands(tg):
+    try:
+        tg.call("setMyCommands", {"commands": BOT_COMMANDS}, tries=1)
+    except TelegramFatal:
+        raise
+    except TelegramError as e:
+        log.debug("Không đăng ký được lệnh bot: %s", e)
 
 
 def kb_duplicate(qid, done=False):
@@ -799,8 +882,11 @@ def kb_duplicate(qid, done=False):
 
 # ─────────────────────────────── bộ não ───────────────────────────────
 class Backup:
-    def __init__(self, cfg: Config, state: State, tg: Telegram, once=False, upload_existing=False):
+    def __init__(self, cfg: Config, state: State, tg: Telegram, once=False, upload_existing=False,
+                 config_path: Path = None):
         self.cfg, self.state, self.tg = cfg, state, tg
+        self.config_path = config_path
+        self.new_dirs = set()      # folder mới thấy trong library_dir, chờ lần quét sau mới nhận
         self.router = Router(cfg, state, tg)
         self.once = once
         self.upload_existing = upload_existing
@@ -825,6 +911,7 @@ class Backup:
 
     # ---------- quét ----------
     def init_roots(self) -> list:
+        self.discover_folders()
         roots, fresh = [], []
         for r in self.roots:
             if r.kind == "category" and not r.path.exists():
@@ -1160,16 +1247,168 @@ class Backup:
             raise
         self.state.mark(p, st, sha, "asking")
 
+    # ---------- thêm category ----------
+    def add_category(self, name, icon="📁", folder: Path = None, upload_existing=False):
+        """Tạo category mới: folder trên máy + topic Telegram + ghi vào config.ini.
+        Trả về (category, lỗi, có_tạo_mới_không)."""
+        name = " ".join(name.split()).rstrip(". ")
+        if not name or len(name) > 40:
+            return None, "Tên thư mục phải từ 1 đến 40 ký tự", False
+        if NAME_BAD.search(name):
+            return None, 'Tên không được chứa các ký tự  < > : " / \\ | ? * [ ]', False
+        for c in self.cfg.categories:
+            if c.name.casefold() == name.casefold() or (folder and _norm(c.folder) == _norm(folder)):
+                return c, f"Đã có {c.label} rồi", False
+        slug = base = slugify(name)
+        n = 2
+        while self.cfg.category(slug):
+            slug, n = f"{base}-{n}", n + 1
+        default_folder = self.cfg.library_dir / name
+        cat = Category(name=name, slug=slug, icon=icon or "📁", folder=folder or default_folder, auto=[], chat_id="")
+        cat.folder.mkdir(parents=True, exist_ok=True)
+        if self.config_path:
+            extra = "" if _norm(cat.folder) == _norm(default_folder) else f"folder = {cat.folder}\n"
+            with open(self.config_path, "a", encoding="utf-8") as f:
+                f.write(f"\n[category: {name}]\nicon = {cat.icon}\n{extra}")
+        self.cfg.categories.append(cat)
+        if upload_existing:
+            self.state.set_meta(f"root:{cat.folder}", "upload")
+        self.roots = self._build_roots()
+        self.skip_dirs = {_norm(r.path) for r in self.roots}
+        self.router.target(f"cat:{cat.slug}")          # tạo topic ngay
+        self.refresh_keyboards()
+        log.info("Đã tạo category mới %s → %s", cat.label, cat.folder)
+        return cat, None, True
+
+    def discover_folders(self):
+        """Folder mới bạn tạo trong library_dir trên máy → tự thành category + topic mới."""
+        lib = self.cfg.library_dir
+        if not self.cfg.auto_categories or not lib.is_dir():
+            return
+        known = {_norm(c.folder) for c in self.cfg.categories}
+        try:
+            entries = list(os.scandir(lib))
+        except OSError:
+            return
+        seen = set()
+        for e in entries:
+            try:
+                if not e.is_dir() or e.is_symlink():
+                    continue
+            except OSError:
+                continue
+            k = _norm(e.path)
+            if (e.name.startswith(".") or _match(e.name, self.cfg.exclude_dirs)
+                    or DEFAULT_FOLDER_NAMES.match(e.name) or k in known):
+                continue
+            seen.add(k)
+            if not self.once and k not in self.new_dirs:
+                continue        # đợi lần quét sau: tránh lúc bạn đang gõ tên folder
+            cat, err, created = self.add_category(e.name, folder=Path(e.path), upload_existing=True)
+            if created:
+                self.router.send(f"cat:{cat.slug}", lambda c, t: self.tg.send_message(
+                    f"📁 Thấy thư mục mới trên máy {HOST}:\n{cat.folder}\n"
+                    "→ Đã tạo topic này. File trong thư mục sẽ được backup lên đây.", c, t))
+            elif err and k not in self.warned:
+                log.warning("Không nhận folder %s làm category: %s", e.path, err)
+                self.warned.add(k)
+        self.new_dirs = seen
+
+    def refresh_keyboards(self):
+        """Thêm nút của category mới vào các file đang chờ phân loại."""
+        for q in self.state.open_classify_questions():
+            if not q.q_msg:
+                continue
+            try:
+                self.tg.call("editMessageReplyMarkup", {
+                    "chat_id": q.chat, "message_id": q.q_msg,
+                    "reply_markup": _kb(kb_classify(q.id, self.cfg.categories, q.sha))}, tries=1)
+            except TelegramFatal:
+                raise
+            except TelegramError:
+                pass
+
+    def _reply(self, chat, thread, text):
+        try:
+            self.tg.send_message(text, chat, thread)
+        except TelegramFatal:
+            raise
+        except TelegramError as e:
+            log.warning("Không trả lời được: %s", e)
+
+    def on_message(self, msg):
+        """Lệnh /new, /list, /help và câu trả lời tên thư mục mới."""
+        chat = str((msg.get("chat") or {}).get("id"))
+        text = (msg.get("text") or "").strip()
+        if chat not in self.allowed_chats or not text:
+            return
+        thread = msg.get("message_thread_id") if msg.get("is_topic_message") else None
+        reply_id = (msg.get("reply_to_message") or {}).get("message_id")
+        key = f"newcat:{chat}:{reply_id}"
+        qid = self.state.meta(key) if reply_id else None
+        if qid:
+            return self._name_for_question(int(qid), key, chat, thread, reply_id, msg["message_id"], text)
+        m = re.match(r"^/(\w+)(?:@\w+)?\s*(.*)$", text, re.S)
+        if not m:
+            return
+        cmd, arg = m.group(1).lower(), m.group(2).strip()
+        if cmd in ("new", "them", "add", "tao"):
+            if not arg:
+                return self._reply(chat, thread, "Cú pháp: /new Tên thư mục   (vd: /new 🏖 Du lịch)")
+            icon, name = parse_category_text(arg)
+            cat, err, created = self.add_category(name, icon)
+            if created:
+                self._reply(chat, thread, f"✅ Đã tạo {cat.label}\n📂 Trên máy: {cat.folder}\n💬 Topic: {cat.label}")
+            else:
+                self._reply(chat, thread, f"⚠️ {err}")
+        elif cmd in ("list", "ds"):
+            lines = [f"{c.label} → {c.folder}" + (f"  (tự xếp: {' '.join(c.auto)})" if c.auto else "")
+                     for c in self.cfg.categories]
+            self._reply(chat, thread, "📚 Các thư mục:\n" + ("\n".join(lines) or "(chưa có)"))
+        elif cmd in ("help", "start"):
+            self._reply(chat, thread, HELP_TEXT)
+
+    def _name_for_question(self, qid, key, chat, thread, prompt_id, msg_id, text):
+        icon, name = parse_category_text(text)
+        cat, err, created = self.add_category(name, icon)
+        if not cat:
+            return self._reply(chat, thread, f"⚠️ {err} — trả lời lại tin nhắn của bot bằng tên khác nhé")
+        self.state.del_meta(key)
+        q = self.state.question(qid)
+        if not q or q.status != "open":
+            return self._reply(chat, thread, f"✅ Đã có {cat.label} (file kia đã được xử lý trước đó)")
+        try:
+            result = self.act_classify(q, cat)
+        except (OSError, FileChanged) as e:
+            self.state.set_meta(key, str(qid))
+            return self._reply(chat, thread, f"⚠️ Đã tạo {cat.label} nhưng chưa chuyển được file ({e}). "
+                                             "Bấm nút trên file để thử lại.")
+        try:      # dọn tin nhắn hỏi tên + câu trả lời
+            self.tg.call("deleteMessages", {"chat_id": chat, "message_ids": [prompt_id, msg_id]}, tries=1)
+        except TelegramFatal:
+            raise
+        except TelegramError:
+            self._reply(chat, thread, result)
+        log.info("Tạo %s và xếp file %s vào đó", cat.label, q.path)
+
     # ---------- nút bấm ----------
     def poll(self, timeout: int, confirm=False):
         """Nhận các lần bấm nút từ Telegram (long polling).
         Offset chỉ giữ trong bộ nhớ: Telegram tự giữ các lần bấm chưa xác nhận (tới 24h),
         nên khởi động lại vẫn nhận được mà không sợ lệch số thứ tự update."""
         updates = self.tg.call("getUpdates", {"offset": self.offset, "timeout": timeout,
-                                              "allowed_updates": ["callback_query"]},
+                                              "allowed_updates": ["callback_query", "message"]},
                                timeout=timeout + 15, tries=2) or []
         for u in updates:
             self.offset = u["update_id"] + 1
+            if u.get("message"):
+                try:
+                    self.on_message(u["message"])
+                except (TelegramFatal, NetworkError):
+                    raise
+                except Exception:
+                    log.exception("Lỗi khi xử lý tin nhắn")
+                continue
             cq = u.get("callback_query")
             if not cq:
                 continue
@@ -1227,6 +1466,13 @@ class Backup:
             return self.act_classify(q, cat)
         if action == "k":
             return self.act_classify(q, None)
+        if action == "n":
+            m = self.tg.send_message(
+                f"✏️ Trả lời tin nhắn này bằng TÊN THƯ MỤC MỚI cho:\n📄 {q.shown}\n"
+                "(muốn có icon thì gõ emoji trước, vd: 🏖 Du lịch)",
+                q.chat, q.thread, markup={"force_reply": True, "input_field_placeholder": "Tên thư mục mới"})
+            self.state.set_meta(f"newcat:{q.chat}:{m['message_id']}", str(q.id))
+            return "✏️ Gõ tên thư mục mới để trả lời bot"
         if action == "s":
             return self.act_skip(q)
         if action == "d":
@@ -1340,8 +1586,53 @@ def cmd_get_chat_id(tg: Telegram):
     print("→ Dán số chat_id vào config.ini (dùng category thì lấy id của NHÓM đã bật Topics, dạng -100…)")
 
 
+def autodetect_chat_id(cfg: Config, tg: Telegram, config_path: Path) -> str:
+    """chat_id để trống → tự tìm nhóm (đã bật Topics nếu dùng category) mà bot đang ở,
+    rồi ghi luôn vào config.ini."""
+    updates = tg.call("getUpdates", {"timeout": 0, "allowed_updates":
+                                     ["message", "my_chat_member", "callback_query"]}, tries=2) or []
+    ids = []
+    for u in updates:
+        for key in ("message", "edited_message", "my_chat_member"):
+            obj = u.get(key) or {}
+            chat = obj.get("chat") or {}
+            if chat.get("type") in ("group", "supergroup", "private") and chat.get("id") not in ids:
+                ids.append(chat["id"])
+            if obj.get("migrate_to_chat_id") and obj["migrate_to_chat_id"] not in ids:
+                ids.append(obj["migrate_to_chat_id"])     # nhóm thường → siêu nhóm khi bật Topics
+    found = []
+    for cid in reversed(ids):                             # mới nhất trước
+        try:
+            chat = tg.call("getChat", {"chat_id": cid}, tries=2, strict=False)
+        except TelegramFatal:
+            raise
+        except TelegramError:
+            continue
+        if cfg.use_topics and not chat.get("is_forum"):
+            continue
+        found.append(chat)
+    if not found:
+        sys.exit("Chưa có chat_id và không tự tìm được nhóm nào.\n"
+                 + ("→ Tạo nhóm, bật Chủ đề (Topics), thêm bot làm admin rồi chạy lại.\n" if cfg.use_topics else
+                    "→ Mở chat với bot, bấm Start rồi chạy lại.\n")
+                 + "→ Hoặc chạy  python backup.py --get-chat-id  rồi tự dán vào config.ini.")
+    chat = found[0]
+    cid = str(chat["id"])
+    text = config_path.read_text(encoding="utf-8-sig")
+    new, n = re.subn(r"(?m)^(chat_id[ \t]*=)[ \t]*$", rf"\g<1> {cid}", text, count=1)
+    if n:
+        config_path.write_text(new, encoding="utf-8")
+    name = chat.get("title") or chat.get("first_name") or ""
+    log.info("Tự tìm được chat_id = %s (%s)%s", cid, name, " — đã ghi vào config.ini" if n else "")
+    if len(found) > 1:
+        log.info("Bot đang ở nhiều nhóm, đã chọn nhóm mới nhất. Các nhóm khác: %s",
+                 ", ".join(f"{c['id']} ({c.get('title', '')})" for c in found[1:]))
+    return cid
+
+
 def cmd_test(cfg: Config, state: State, tg: Telegram):
     router = Router(cfg, state, tg)
+    register_commands(tg)
     keys = ["general"]
     if cfg.categories:
         keys = ["inbox", "general"] + [f"cat:{c.slug}" for c in cfg.categories]
@@ -1423,13 +1714,15 @@ def main():
         if args.status:
             return cmd_status(State(STATE_DB))
         if not cfg.chat_id:
-            sys.exit("Chưa có chat_id trong config.ini → chạy:  python backup.py --get-chat-id")
+            cfg.chat_id = autodetect_chat_id(cfg, tg, args.config)
 
         if args.test:
             return cmd_test(cfg, State(STATE_DB), tg)
         lock = acquire_lock()  # noqa: F841 — giữ khóa tới khi thoát
         state = State(STATE_DB)
-        bk = Backup(cfg, state, tg, once=args.once, upload_existing=args.upload_existing)
+        bk = Backup(cfg, state, tg, once=args.once, upload_existing=args.upload_existing,
+                    config_path=args.config)
+        register_commands(tg)
         if args.once:
             bk.poll(0, confirm=True)
             bk.scan()
