@@ -1,0 +1,8 @@
+# bí mật & trạng thái riêng của từng máy
+config.ini
+state.db
+state.db-journal
+*.log
+*.log.*
+.tele-backup.lock
+__pycache__/
