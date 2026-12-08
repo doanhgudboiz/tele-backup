@@ -27,6 +27,32 @@ Lỡ hỏng ổ, mất máy hay xoá nhầm thì file vẫn còn trên Telegram.
 - Trên máy tạo folder mới trong `TeleBackup` (vd `TeleBackup\Du lịch`) → sau khoảng 1–2 phút tool tự tạo topic và backup file bên trong
 
 Thư mục mới được ghi luôn vào `config.ini`. Gõ `/list` để xem các thư mục đang có, `/help` để xem lệnh.
+
+## 🤖 Tự phân loại (học từ các lần bạn chọn)
+Tool học trên máy, không gửi nội dung file đi đâu. Nó dựa vào tên file, đuôi file, loại file, nguồn
+(Downloads/Desktop) và các mẫu tên quen thuộc như ảnh chụp màn hình, ảnh điện thoại, hoá đơn…
+- Mỗi lần bạn bấm chọn thư mục cho một file, tool ghi nhớ lại. File bạn tự bỏ vào folder category cũng được tính.
+- File mới tải về giống những file bạn từng xếp thì tool **tự xếp** luôn. Caption ghi `🤖 Tự xếp vào … (95% chắc)`.
+  Tool chỉ tự xếp khi thư mục đó đã được chọn ít nhất 5 lần và tên file có dấu hiệu riêng của thư mục đó.
+- Chưa đủ chắc thì vẫn hỏi như cũ, kèm nút **⭐ gợi ý** ở trên cùng.
+- Mọi file đã backup đều có nút **🔄 Đổi chỗ**: tool xếp sai thì bấm vào, chọn thư mục khác, file trên máy và
+  bản backup cùng được chuyển sang. Tool học luôn từ lần sửa đó.
+
+### Dọn file cũ: `/sort`
+Gõ `/sort` trên Telegram (hoặc `python backup.py --sort` trên máy). Tool quét các file **nằm ngay trong**
+Downloads/Desktop rồi gom thành nhóm, mỗi nhóm kèm một thư mục đề xuất. Thư mục con như project hay folder giải nén
+thì để nguyên. Ví dụ các nhóm:
+`📸 Ảnh chụp màn hình`, `📚 Học tập` (cours, TD, TP, exam…), `🧾 Hoá đơn & giấy tờ`, `📋 CV & xin việc`, `📄 Tài liệu PDF`,
+`🖼 Ảnh`, `🎬 Video`, `🗜 File nén`, `⚙️ File cài đặt`… Nhóm nào đoán ra được thư mục có sẵn thì trỏ thẳng vào thư mục đó.
+
+Dưới mỗi nhóm có các nút:
+- **✅ Xếp + backup**: tạo thư mục (nếu mới), chuyển file vào, backup dần lên topic (mỗi phút khoảng 30 file)
+- **📁 Chỉ xếp**: chuyển file vào thư mục nhưng không backup. Hợp với file cài đặt hay video nặng.
+- **↪️ Thư mục khác**: chọn một thư mục có sẵn cho cả nhóm
+- **✏️ Đổi tên**: đặt tên khác cho thư mục mới (trả lời tin nhắn của bot)
+- **⏭ Bỏ qua**: để nguyên
+
+Xếp xong một nhóm là tool học luôn, nên lần sau gặp file tương tự nó tự xếp được.
 **File mới trong `watch_dirs`** (vd Documents) → gửi lên topic **🗂 Chung**.
 
 Mỗi file đã backup có nút **📂 Mở trên máy**: bấm trên Telegram là máy tính mở đúng thư mục và chọn sẵn file.
@@ -102,6 +128,7 @@ journalctl --user -u tele-backup -f              # xem log
 | `python join_parts.py <thư mục>` | Ghép file bị cắt nhiều phần |
 | `/new Tên` (trên Telegram) | Tạo thư mục mới: folder trên máy + topic |
 | `/list` (trên Telegram) | Xem các thư mục |
+| `/sort` (trên Telegram) hoặc `python backup.py --sort` | Dọn file cũ: gom nhóm + đề xuất thư mục |
 
 ## Kiểm tra "file đã có trên máy chưa" hoạt động thế nào
 Tool nhớ kích thước của mọi file trong `inbox_dirs`, `watch_dirs`, các folder category và `index_dirs`.

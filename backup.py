@@ -31,6 +31,7 @@ import hashlib
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -42,7 +43,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -62,6 +63,8 @@ MAX_FAILS = 5      # Telegram từ chối 1 file bao nhiêu lần thì bỏ qua 
 SEND_GAP = 1.1     # giây tối thiểu giữa 2 lần gọi Telegram
 POLL_MAX = 25      # long-polling chờ nút bấm tối đa bao nhiêu giây
 INDEX_EVERY = 10   # index_dirs được quét lại sau mỗi bao nhiêu lần quét
+MAX_SENDS_PER_SCAN = 30   # gửi tối đa bấy nhiêu file mỗi lượt quét, để nút bấm vẫn phản hồi nhanh
+MAX_EXAMPLES_PER_GROUP = 30   # dọn file cũ: mỗi nhóm chỉ học tối đa bấy nhiêu mẫu
 
 TOPIC_INBOX = "📥 Cần phân loại"
 TOPIC_GENERAL = "🗂 Chung"
@@ -76,6 +79,8 @@ STATUS_LABELS = {
     "asked": "đã hỏi cho vào đâu",
     "asked_dup": "báo file đã có trên máy",
     "auto": "tự xếp theo luật auto",
+    "auto_ml": "tự xếp nhờ học từ các lần bạn chọn",
+    "kept": "để nguyên chỗ cũ / chỉ xếp không backup",
     "ignored": "bạn chọn không backup",
     "seen": "đã sửa nhưng không gửi lại",
     "empty": "file rỗng",
@@ -122,6 +127,9 @@ class Config:
     first_run: str
     upload_modified: bool
     auto_categories: bool
+    auto_sort: bool
+    auto_sort_confidence: float
+    auto_sort_min_examples: int
     scan_interval: int
     settle_seconds: int
     part_mb: float
@@ -249,6 +257,9 @@ def load_config(path: Path) -> Config:
         first_run=b.get("first_run", fallback="baseline").strip().lower(),
         upload_modified=b.getboolean("upload_modified", fallback=True),
         auto_categories=b.getboolean("auto_categories", fallback=True),
+        auto_sort=b.getboolean("auto_sort", fallback=True),
+        auto_sort_confidence=min(0.99, max(0.5, b.getfloat("auto_sort_confidence", fallback=0.9))),
+        auto_sort_min_examples=max(1, b.getint("auto_sort_min_examples", fallback=5)),
         scan_interval=max(5, b.getint("scan_interval", fallback=60)),
         settle_seconds=max(0, b.getint("settle_seconds", fallback=30)),
         part_mb=b.getfloat("part_mb", fallback=49),
@@ -453,6 +464,11 @@ class State:
                 size INTEGER, mtime_ns INTEGER, sha TEXT, shown TEXT, dup_of TEXT,
                 chat TEXT, thread INTEGER, ids TEXT, q_msg INTEGER, has_file INTEGER,
                 status TEXT, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS examples(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT, feats TEXT, path TEXT, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS backlog(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT, slug TEXT, name TEXT, icon TEXT,
+                files TEXT, chat TEXT, thread INTEGER, msg_id INTEGER, created_at TEXT);
             CREATE INDEX IF NOT EXISTS files_size ON files(size);
             CREATE INDEX IF NOT EXISTS files_sha ON files(sha256);
             CREATE INDEX IF NOT EXISTS questions_sha ON questions(sha, status);
@@ -476,6 +492,10 @@ class State:
                         (str(path), st.st_size, st.st_mtime_ns, sha, status, _now()))
         if commit:
             self.db.commit()
+
+    def status(self, path):
+        r = self.db.execute("SELECT status FROM files WHERE path=?", (str(path),)).fetchone()
+        return r[0] if r else None
 
     def forget(self, path):
         self.db.execute("DELETE FROM files WHERE path=?", (str(path),))
@@ -564,7 +584,44 @@ class State:
 
     def open_classify_questions(self):
         return [self._q(r) for r in self.db.execute(
-            f"SELECT {','.join(Q_COLS)} FROM questions WHERE status='open' AND kind='classify'").fetchall()]
+            f"SELECT {','.join(Q_COLS)} FROM questions WHERE status='open' AND kind IN ('classify','reclass')"
+        ).fetchall()]
+
+    def open_question_paths(self):
+        return {r[0] for r in self.db.execute("SELECT path FROM questions WHERE status='open'")}
+
+    # --- mẫu để học phân loại ---
+    def add_example(self, slug, feats, path):
+        self.db.execute("INSERT INTO examples (slug, feats, path, created_at) VALUES (?,?,?,?)",
+                        (slug, json.dumps(feats), str(path), _now()))
+        self.db.commit()
+
+    def examples(self):
+        return [(slug, json.loads(f)) for slug, f in self.db.execute("SELECT slug, feats FROM examples")]
+
+    # --- nhóm file cũ (lệnh /sort) ---
+    def new_group(self, g) -> int:
+        cur = self.db.execute("INSERT INTO backlog (status, slug, name, icon, files, created_at) "
+                              "VALUES ('open',?,?,?,?,?)",
+                              (g["slug"], g["name"], g["icon"], json.dumps(g["files"]), _now()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def group(self, gid):
+        r = self.db.execute("SELECT id, status, slug, name, icon, files, chat, thread, msg_id FROM backlog "
+                            "WHERE id=?", (gid,)).fetchone()
+        if not r:
+            return None
+        return SimpleNamespace(id=r[0], status=r[1], slug=r[2], name=r[3], icon=r[4], files=json.loads(r[5]),
+                               chat=r[6], thread=r[7], msg_id=r[8])
+
+    def update_group(self, gid, **kw):
+        cols = ", ".join(f"{k}=?" for k in kw)
+        self.db.execute(f"UPDATE backlog SET {cols} WHERE id=?", (*kw.values(), gid))
+        self.db.commit()
+
+    def open_groups(self):
+        return [self.group(r[0]) for r in self.db.execute("SELECT id FROM backlog WHERE status='open'")]
 
     def open_questions(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM questions WHERE status='open'").fetchone()[0]
@@ -752,6 +809,142 @@ def make_caption(shown: str, p: Path, st, sha: str, i: int, total: int, header: 
     return text
 
 
+# ─────────────────────────────── tự phân loại ───────────────────────────────
+KIND_EXT = {
+    "image": "jpg jpeg png gif webp heic heif bmp tif tiff svg raw cr2 nef arw dng",
+    "video": "mp4 mov mkv avi webm m4v 3gp wmv flv",
+    "audio": "mp3 wav m4a aac flac ogg opus wma",
+    "pdf": "pdf",
+    "doc": "doc docx odt rtf txt md pages",
+    "sheet": "xls xlsx xlsm ods csv numbers",
+    "slide": "ppt pptx odp key",
+    "archive": "zip rar 7z tar gz bz2 xz tgz",
+    "installer": "exe msi dmg pkg deb rpm appimage apk iso",
+    "code": "py c cpp h hpp java js ts html css ipynb json xml yml yaml sh bat ps1 m sql ino",
+    "ebook": "epub mobi azw3",
+    "cad": "stl step stp iges igs dwg dxf sldprt sldasm f3d ipt iam prt asm drw",
+    "font": "ttf otf woff woff2",
+}
+EXT_KIND = {e: k for k, exts in KIND_EXT.items() for e in exts.split()}
+FILE_PATTERNS = [
+    ("screenshot", re.compile(r"screenshot|screen ?shot|capture d.?ecran|anh chup man hinh|snip|clip_image")),
+    ("camera", re.compile(r"^(img|dsc|dscn|pxl|mvimg|vid|dcim)[_ -]?\d")),
+    ("whatsapp", re.compile(r"whatsapp")),
+    ("zalo", re.compile(r"zalo")),
+    ("messenger", re.compile(r"^received_|fb_img|messenger")),
+    ("scan", re.compile(r"scan|numerisation")),
+    ("invoice", re.compile(r"facture|invoice|receipt|recu\b|hoa ?don")),
+]
+STOPWORDS = set("the and for with from copy final new old de la le les du des et un une en au aux pour par sur "
+                "avec dans of to in on an v1 v2 v3 www com html download telechargement".split())
+KIND_PROPOSAL = {
+    "image": ("Ảnh", "🖼"), "video": ("Video", "🎬"), "audio": ("Âm thanh", "🎵"),
+    "pdf": ("Tài liệu PDF", "📄"), "doc": ("Văn bản", "📝"), "sheet": ("Bảng tính", "📊"),
+    "slide": ("Thuyết trình", "📽"), "archive": ("File nén", "🗜"), "installer": ("File cài đặt", "⚙️"),
+    "code": ("Code", "💻"), "ebook": ("Sách", "📖"), "cad": ("CAO - CAD", "📐"), "font": ("Font chữ", "🔤"),
+}
+KEYWORD_PROPOSALS = [
+    ("Ảnh chụp màn hình", "📸", {"pat:screenshot"}),
+    ("Hoá đơn & giấy tờ", "🧾", {"pat:invoice"} | {f"w:{w}" for w in (
+        "facture factures invoice receipt attestation contrat bail caf assurance releve rib quittance "
+        "impots avis certificat passeport visa titre sejour carte identite payslip bulletin").split()}),
+    ("CV & xin việc", "📋", {f"w:{w}" for w in (
+        "cv resume lettre motivation cover candidature stage alternance internship entretien").split()}),
+    ("Học tập", "📚", {f"w:{w}" for w in (
+        "cours td tp exam examen exams insa chapitre chapter lecture devoir dm ds ie partiel corrige "
+        "correction exercice exercices poly fimi asinsa physique chimie maths math mecanique thermo "
+        "thermodynamique algebre analyse informatique rapport compte rendu cr").split()}),
+]
+
+
+def _ascii(s: str) -> str:
+    s = s.replace("đ", "d").replace("Đ", "D")
+    return unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
+
+
+def _size_bucket(n):
+    return "s" if n < 100_000 else "m" if n < 5 * MB else "l" if n < 100 * MB else "xl"
+
+
+def file_features(root, p: Path, size: int) -> list:
+    """Đặc trưng của 1 file để học / đoán: đuôi, loại, nguồn, kích thước, mẫu tên, từ trong tên."""
+    ext = p.suffix.lstrip(".").lower()
+    feats = {f"ext:{ext or '-'}", f"kind:{EXT_KIND.get(ext, 'other')}", f"size:{_size_bucket(size)}"}
+    if root is not None:
+        feats.add(f"src:{_ascii(Path(root).name) or '-'}")
+    name = _ascii(p.name)
+    feats |= {f"pat:{n}" for n, rx in FILE_PATTERNS if rx.search(name)}
+    for t in re.split(r"[^a-z0-9]+", _ascii(p.stem)):
+        if len(t) < 2 or t in STOPWORDS or t.isdigit():
+            continue
+        feats.add(f"w:{t}")
+        base = t.rstrip("0123456789")
+        if base != t and len(base) >= 2:
+            feats.add(f"w:{base}")
+    if root is not None:
+        try:
+            for part in p.parent.relative_to(root).parts:
+                feats |= {f"dir:{t}" for t in re.split(r"[^a-z0-9]+", _ascii(part)) if len(t) >= 3 and not t.isdigit()}
+        except ValueError:
+            pass
+    return sorted(feats)
+
+
+def propose_category(feats):
+    """Đề xuất tên thư mục mới cho 1 file (dùng khi dọn file cũ)."""
+    fs = set(feats)
+    for name, icon, keys in KEYWORD_PROPOSALS:
+        if fs & keys:
+            return name, icon
+    kind = next((f[5:] for f in feats if f.startswith("kind:")), "other")
+    return KIND_PROPOSAL.get(kind, ("Khác", "🗃"))
+
+
+class Model:
+    """Naive Bayes đơn giản, học từ các lần bạn chọn thư mục cho file."""
+    NONE = "__none__"       # các lần bạn chọn 'để nguyên' / 'không backup'
+
+    def __init__(self):
+        self.docs = Counter()
+        self.counts = defaultdict(Counter)
+
+    def add(self, slug, feats):
+        self.docs[slug] += 1
+        self.counts[slug].update(set(feats))
+
+    def predict(self, feats, slugs):
+        """Trả về (slug đoán được hoặc None, xác suất)."""
+        cands = [s for s in slugs if self.docs[s]] + ([self.NONE] if self.docs[self.NONE] else [])
+        if not cands:
+            return None, 0.0
+        total = sum(self.docs[s] for s in cands)
+        scores = {}
+        for s in cands:
+            n = self.docs[s]
+            lp = math.log((n + 1) / (total + len(cands)))
+            for f in feats:
+                lp += math.log((self.counts[s][f] + 0.5) / (n + 1))
+            scores[s] = lp
+        top = max(scores.values())
+        ex = {s: math.exp(v - top) for s, v in scores.items()}
+        best = max(ex, key=ex.get)
+        prob = ex[best] / sum(ex.values())
+        return (None if best == self.NONE else best), prob
+
+    def evidence(self, slug, feats) -> bool:
+        """Có đặc trưng nào gần như chỉ thấy ở thư mục này không (để tránh tự xếp bừa)."""
+        n = self.docs[slug]
+        for f in feats:
+            if not f.startswith(("w:", "pat:", "dir:", "ext:")):
+                continue
+            c = self.counts[slug][f]
+            if c >= max(2, 0.4 * n):
+                other = sum(self.counts[s][f] for s in self.docs if s != slug)
+                if other <= 0.2 * c:
+                    return True
+        return False
+
+
 # ─────────────────────────────── thao tác trên máy ───────────────────────────────
 def reveal(path: Path):
     """Mở thư mục chứa file và chọn sẵn (tô sáng) đúng file đó."""
@@ -823,20 +1016,46 @@ def _btn(text, data):
 
 
 def kb_open(sha):
-    return [[_btn("📂 Mở trên máy", f"o:{sha[:24]}")]]
+    return [[_btn("🔄 Đổi chỗ", f"r:{sha[:24]}"), _btn("📂 Mở trên máy", f"o:{sha[:24]}")]]
 
 
-def kb_classify(qid, cats, sha):
+def kb_classify(qid, cats, sha, suggest=None, reclassify=False):
     rows, row = [], []
+    if suggest:
+        rows.append([_btn(f"⭐ {suggest.label}", f"c:{qid}:{suggest.slug}")])
     for c in cats:
+        if suggest and c.slug == suggest.slug:
+            continue
         row.append(_btn(c.label, f"c:{qid}:{c.slug}"))
         if len(row) == 2:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
-    rows.append([_btn("📌 Để nguyên chỗ cũ", f"k:{qid}"), _btn("🚫 Không backup", f"s:{qid}")])
+    if reclassify:
+        rows.append([_btn("↩️ Giữ chỗ cũ", f"x:{qid}")])
+    else:
+        rows.append([_btn("📌 Để nguyên chỗ cũ", f"k:{qid}"), _btn("🚫 Không backup", f"s:{qid}")])
     rows.append([_btn("➕ Thư mục mới", f"n:{qid}"), _btn("📂 Mở trên máy", f"o:{sha[:24]}")])
+    return rows
+
+
+def kb_group(gid):
+    return [[_btn("✅ Xếp + backup", f"b:{gid}:ok"), _btn("📁 Chỉ xếp", f"b:{gid}:mv")],
+            [_btn("↪️ Thư mục khác", f"b:{gid}:ch"), _btn("✏️ Đổi tên", f"b:{gid}:rn")],
+            [_btn("⏭ Bỏ qua", f"b:{gid}:sk")]]
+
+
+def kb_group_choose(gid, cats):
+    rows, row = [], []
+    for c in cats:
+        row.append(_btn(c.label, f"b:{gid}:to:{c.slug}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([_btn("⬅️ Quay lại", f"b:{gid}:bk")])
     return rows
 
 
@@ -848,10 +1067,12 @@ HELP_TEXT = (
     "/new Tên — tạo thư mục mới (folder trên máy + topic ở đây). Muốn có icon thì gõ emoji trước, "
     "vd: /new 🏖 Du lịch\n"
     "/list — xem các thư mục đang có\n"
+    "/sort — quét file cũ trong Downloads/Desktop, gom nhóm và đề xuất thư mục để xếp\n"
     "Trên máy: tạo folder mới trong thư mục TeleBackup là tự có topic mới.\n"
     "File chờ phân loại có nút ➕ Thư mục mới để tạo thư mục và xếp file vào luôn.")
 BOT_COMMANDS = [{"command": "new", "description": "Tạo thư mục mới (folder trên máy + topic)"},
                 {"command": "list", "description": "Xem các thư mục / category"},
+                {"command": "sort", "description": "Dọn file cũ: gom nhóm + đề xuất thư mục"},
                 {"command": "help", "description": "Hướng dẫn"}]
 
 
@@ -887,6 +1108,9 @@ class Backup:
         self.cfg, self.state, self.tg = cfg, state, tg
         self.config_path = config_path
         self.new_dirs = set()      # folder mới thấy trong library_dir, chờ lần quét sau mới nhận
+        self.model = Model()
+        for slug, feats in state.examples():
+            self.model.add(slug, feats)
         self.router = Router(cfg, state, tg)
         self.once = once
         self.upload_existing = upload_existing
@@ -982,6 +1206,10 @@ class Backup:
                 stats[result] += 1
                 if result not in ("busy", "error"):
                     pending.pop(key, None)
+                if sum(stats[k] for k in ("uploaded", "auto", "auto_ml", "asked", "asked_dup")) >= MAX_SENDS_PER_SCAN:
+                    log.info("Đã gửi %d file trong lượt này — phần còn lại để lượt sau", MAX_SENDS_PER_SCAN)
+                    pending = {**self.pending, **pending}
+                    break
         except NetworkError as e:
             stats["offline"] += 1
             log.warning("Không kết nối được Telegram (%s) — lần sau sẽ thử lại", e)
@@ -1060,8 +1288,12 @@ class Backup:
         except TelegramError as e:
             return self._upload_failed(p, st, sha, shown, e)
         self.fails.pop(str(p), None)
+        was_sorted = self.state.status(p) == "sorted"
         self.state.add_blob(sha, st.st_size, p, ids, chat, thread)
         self.state.mark(p, st, sha, "uploaded")
+        if root.kind == "category" and not was_sorted:     # bạn tự bỏ file vào folder này → học
+            self.learn(root.cat.slug, [f for f in file_features(root.path, p, st.st_size)
+                                       if not f.startswith(("src:", "dir:"))], p)
         log.info("Đã gửi %s → %s (%s)", p, self.router.title(root.route), human(st.st_size))
         return "uploaded"
 
@@ -1081,18 +1313,18 @@ class Backup:
             # 2) Khớp luật auto của category nào?
             cat = next((c for c in self.cfg.categories if c.auto and _match(p.name, c.auto)), None)
             if cat:
-                dest = move_into(root.path, p, cat.folder)
-                self.state.forget(p)
-                st2 = os.stat(dest)
-                res = self.ensure_backup(f"cat:{cat.slug}", show_path(cat.folder, dest), dest,
-                                         st2.st_size, st2.st_mtime, sha)
-                if res:
-                    self.state.add_blob(sha, st2.st_size, dest, res[2], res[0], res[1])
-                self.state.mark(dest, st2, sha, "uploaded" if res else "too_big")
-                log.info("Tự xếp %s → %s", p, dest)
+                self._auto_file(root, p, sha, cat)
+                log.info("Tự xếp theo luật auto %s → %s", p, cat.label)
                 return "auto"
-            # 3) Hỏi
-            self.ask_classify(root, p, st, sha, shown)
+            # 3) Đoán từ các lần bạn chọn trước
+            cat, prob, sure = self.guess(file_features(root.path, p, st.st_size))
+            if sure:
+                self._auto_file(root, p, sha, cat,
+                                header=f"🤖 Tự xếp vào {cat.label} ({prob:.0%} chắc) — sai thì bấm 🔄 Đổi chỗ")
+                log.info("Tự xếp (học) %s → %s (%.0f%%)", p, cat.label, prob * 100)
+                return "auto_ml"
+            # 4) Hỏi (kèm gợi ý nếu có)
+            self.ask_classify(root, p, st, sha, shown, suggest=cat if cat and prob >= 0.5 else None)
             log.info("Đã hỏi cho vào đâu: %s", p)
             return "asked"
         except NetworkError:
@@ -1102,6 +1334,17 @@ class Backup:
             return "busy"
         except TelegramError as e:
             return self._upload_failed(p, st, sha, shown, e)
+
+    def _auto_file(self, root, p, sha, cat, header=None):
+        dest = move_into(root.path, p, cat.folder)
+        self.state.forget(p)
+        st2 = os.stat(dest)
+        res = self.ensure_backup(f"cat:{cat.slug}", show_path(cat.folder, dest), dest,
+                                 st2.st_size, st2.st_mtime, sha, header=header)
+        if res:
+            self.state.add_blob(sha, st2.st_size, dest, res[2], res[0], res[1])
+        self.state.mark(dest, st2, sha, "uploaded" if res else "too_big")
+        return dest
 
     def _busy(self, p, err):
         level = logging.DEBUG if str(p) in self.warned else logging.INFO
@@ -1156,7 +1399,7 @@ class Backup:
 
         return self.router.send(key, do)
 
-    def ensure_backup(self, key, shown, p: Path, size, mtime, sha, src=None):
+    def ensure_backup(self, key, shown, p: Path, size, mtime, sha, src=None, header=None):
         """Đảm bảo topic key có bản backup của nội dung sha: copy từ tin nhắn có sẵn (src hoặc blob),
         không được thì gửi lại từ file trên máy. Trả về (chat, thread, ids) hoặc None."""
         if src is None:
@@ -1169,7 +1412,7 @@ class Backup:
 
             def do(chat, thread):
                 return [self.tg.copy_message(src[0], mid, chat, thread,
-                                             make_caption(shown, p, fake_st, sha, i, total),
+                                             make_caption(shown, p, fake_st, sha, i, total, header),
                                              kb_open(sha) if i == total else None)
                         for i, mid in enumerate(src[1], 1)]
             try:
@@ -1179,7 +1422,7 @@ class Backup:
             except TelegramError as e:
                 log.warning("Không copy được tin nhắn cũ (%s) — gửi lại từ máy", e)
         if p and p.exists() and 0 < size and not self._too_big(size):
-            return self.upload(shown, p, os.stat(p), sha, key, buttons=kb_open(sha))
+            return self.upload(shown, p, os.stat(p), sha, key, header=header, buttons=kb_open(sha))
         return None
 
     def _relocate(self, q, key, shown, p, st):
@@ -1207,9 +1450,9 @@ class Backup:
             pass
 
     # ---------- hỏi ----------
-    def ask_classify(self, root, p, st, sha, shown):
+    def ask_classify(self, root, p, st, sha, shown, suggest=None):
         qid = self.state.new_question("classify", root.path, p, st, sha, shown)
-        kb = kb_classify(qid, self.cfg.categories, sha)
+        kb = kb_classify(qid, self.cfg.categories, sha, suggest)
         try:
             blob = self.state.blob(sha)
             if blob or self._too_big(st.st_size):
@@ -1247,6 +1490,29 @@ class Backup:
             raise
         self.state.mark(p, st, sha, "asking")
 
+    # ---------- học phân loại ----------
+    def learn(self, slug, feats, path):
+        self.model.add(slug, feats)
+        self.state.add_example(slug, feats, path)
+
+    def guess(self, feats):
+        """Đoán thư mục. Trả về (category hoặc None, xác suất, đủ_chắc_để_tự_xếp)."""
+        best, prob = self.model.predict(feats, [c.slug for c in self.cfg.categories])
+        cat = self.cfg.category(best) if best else None
+        sure = bool(cat and self.cfg.auto_sort and prob >= self.cfg.auto_sort_confidence
+                    and self.model.docs[best] >= self.cfg.auto_sort_min_examples
+                    and self.model.evidence(best, feats))
+        return cat, prob, sure
+
+    def _root_of(self, path: Path):
+        k = _norm(path)
+        best = None
+        for r in self.roots:
+            rk = _norm(r.path)
+            if k.startswith(rk + os.sep) and (best is None or len(rk) > len(_norm(best.path))):
+                best = r
+        return best
+
     # ---------- thêm category ----------
     def add_category(self, name, icon="📁", folder: Path = None, upload_existing=False):
         """Tạo category mới: folder trên máy + topic Telegram + ghi vào config.ini.
@@ -1271,7 +1537,8 @@ class Backup:
             with open(self.config_path, "a", encoding="utf-8") as f:
                 f.write(f"\n[category: {name}]\nicon = {cat.icon}\n{extra}")
         self.cfg.categories.append(cat)
-        if upload_existing:
+        if upload_existing or self.state.meta(f"root:{cat.folder}") is None:
+            # folder mới: mọi file trong đó (kể cả file vừa được xếp vào) đều cần backup
             self.state.set_meta(f"root:{cat.folder}", "upload")
         self.roots = self._build_roots()
         self.skip_dirs = {_norm(r.path) for r in self.roots}
@@ -1322,7 +1589,8 @@ class Backup:
             try:
                 self.tg.call("editMessageReplyMarkup", {
                     "chat_id": q.chat, "message_id": q.q_msg,
-                    "reply_markup": _kb(kb_classify(q.id, self.cfg.categories, q.sha))}, tries=1)
+                    "reply_markup": _kb(kb_classify(q.id, self.cfg.categories, q.sha,
+                                                    reclassify=q.kind == "reclass"))}, tries=1)
             except TelegramFatal:
                 raise
             except TelegramError:
@@ -1348,6 +1616,10 @@ class Backup:
         qid = self.state.meta(key) if reply_id else None
         if qid:
             return self._name_for_question(int(qid), key, chat, thread, reply_id, msg["message_id"], text)
+        gkey = f"grpname:{chat}:{reply_id}"
+        gid = self.state.meta(gkey) if reply_id else None
+        if gid:
+            return self._rename_group(int(gid), gkey, chat, thread, reply_id, msg["message_id"], text)
         m = re.match(r"^/(\w+)(?:@\w+)?\s*(.*)$", text, re.S)
         if not m:
             return
@@ -1365,6 +1637,9 @@ class Backup:
             lines = [f"{c.label} → {c.folder}" + (f"  (tự xếp: {' '.join(c.auto)})" if c.auto else "")
                      for c in self.cfg.categories]
             self._reply(chat, thread, "📚 Các thư mục:\n" + ("\n".join(lines) or "(chưa có)"))
+        elif cmd in ("sort", "quet", "phanloai", "don"):
+            self._reply(chat, thread, "🧹 Đang quét file cũ…")
+            self._reply(chat, thread, self.plan_backlog())
         elif cmd in ("help", "start"):
             self._reply(chat, thread, HELP_TEXT)
 
@@ -1448,6 +1723,11 @@ class Backup:
                     return f"📂 Đã mở thư mục trên máy {HOST}"
             return "Không tìm thấy file này trên máy nữa"
 
+        if action == "r":
+            return self.act_reclassify(rest)
+        if action == "b":
+            return self.act_group(rest)
+
         qid, _, arg = rest.partition(":")
         q = self.state.question(int(qid)) if qid.isdigit() else None
         if not q:
@@ -1479,7 +1759,38 @@ class Backup:
             return self.act_trash_new(q)
         if action == "g":
             return self.act_keep_both(q)
+        if action == "x":
+            self.state.close_question(q.id)
+            self._restore_open_kb(q)
+            return "↩️ Giữ chỗ cũ"
         return "Nút không hợp lệ"
+
+    def _restore_open_kb(self, q):
+        try:
+            self.tg.call("editMessageReplyMarkup", {"chat_id": q.chat, "message_id": q.q_msg,
+                                                    "reply_markup": _kb(kb_open(q.sha))}, tries=1)
+        except TelegramFatal:
+            raise
+        except TelegramError:
+            pass
+
+    def act_reclassify(self, prefix) -> str:
+        """🔄 Đổi chỗ: hiện lại các nút thư mục ngay trên file đã backup."""
+        row = self.state.db.execute("SELECT sha256 FROM blobs WHERE sha256 LIKE ?", (prefix + "%",)).fetchone()
+        path = next((Path(x) for x in self.state.paths_with_sha(prefix) if os.path.exists(x)), None)
+        if not row or not path:
+            return "Không tìm thấy file này trên máy nữa"
+        sha = row[0]
+        blob = self.state.blob(sha)
+        root = self._root_of(path)
+        root_path = root.path if root else path.parent
+        st = os.stat(path)
+        qid = self.state.new_question("reclass", root_path, path, st, sha, show_path(root_path, path))
+        self.state.set_question_msgs(qid, blob.chat or self.cfg.chat_id, blob.thread, blob.ids, blob.ids[-1], True)
+        self.tg.call("editMessageReplyMarkup", {
+            "chat_id": blob.chat or self.cfg.chat_id, "message_id": blob.ids[-1],
+            "reply_markup": _kb(kb_classify(qid, self.cfg.categories, sha, reclassify=True))}, tries=2)
+        return "🔄 Chọn thư mục mới ở các nút bên dưới file"
 
     def _same_file(self, p: Path, q) -> bool:
         try:
@@ -1495,6 +1806,13 @@ class Backup:
         p = Path(q.path)
         key = f"cat:{cat.slug}" if cat else "general"
         label = self.router.title(key)
+        if q.kind == "reclass" and cat and _norm(p).startswith(_norm(cat.folder) + os.sep):
+            self.state.close_question(q.id)
+            self._restore_open_kb(q)
+            return f"Vẫn ở {label}"
+        feats = file_features(Path(q.root), p, q.size)
+        if q.kind == "reclass":
+            feats = [f for f in feats if not f.startswith(("src:", "dir:"))]
         note, dest = "", None
         if self._same_file(p, q):
             dest = move_into(Path(q.root), p, cat.folder) if cat else p
@@ -1510,8 +1828,9 @@ class Backup:
         if dest and dest != p:
             self.state.forget(p)
         if dest:
-            self.state.mark(dest, os.stat(dest), q.sha, "uploaded")
+            self.state.mark(dest, os.stat(dest), q.sha, "uploaded" if cat else "kept")
         self.state.close_question(q.id)
+        self.learn(cat.slug if cat else Model.NONE, feats, dest or p)
         return f"✅ Đã xếp vào {label}{note}"
 
     def act_skip(self, q) -> str:
@@ -1525,8 +1844,187 @@ class Backup:
         p = Path(q.path)
         if p.exists():
             self.state.mark(p, os.stat(p), q.sha, "ignored")
+            self.learn(Model.NONE, file_features(Path(q.root), p, q.size), p)
         self.state.close_question(q.id)
         return "🚫 Đã bỏ qua, không backup file này"
+
+    # ---------- dọn file cũ: /sort ----------
+    def plan_backlog(self) -> str:
+        """Gom file cũ (nằm ngay trong Downloads/Desktop…) thành nhóm, gửi đề xuất thư mục lên Telegram."""
+        for g in self.state.open_groups():          # bỏ đề xuất cũ chưa xử lý
+            self.state.update_group(g.id, status="expired")
+            if g.msg_id:
+                try:
+                    self.tg.edit(g.chat, g.msg_id, "⌛ Đề xuất cũ — đã thay bằng lần /sort mới", None)
+                except TelegramFatal:
+                    raise
+                except TelegramError:
+                    pass
+        status = dict(self.state.db.execute("SELECT path, status FROM files").fetchall())
+        busy = self.state.open_question_paths()
+        groups, roots_used, n = {}, [], 0
+        for r in self.roots:
+            if r.kind != "inbox" or not r.path.is_dir():
+                continue
+            try:
+                entries = list(os.scandir(r.path))
+            except OSError:
+                continue
+            for e in entries:
+                try:
+                    if not e.is_file(follow_symlinks=False) or _match(e.name, self.cfg.exclude):
+                        continue
+                    st = e.stat()
+                except OSError:
+                    continue
+                key = str(Path(e.path))
+                if key not in status or status[key] in ("asking", "ignored", "kept") or key in busy:
+                    continue
+                p = Path(e.path)
+                feats = file_features(r.path, p, st.st_size)
+                cat, prob, _ = self.guess(feats)
+                if cat and prob >= 0.7 and self.model.docs[cat.slug] >= 2:
+                    gk, name, icon, slug = ("cat", cat.slug), cat.name, cat.icon, cat.slug
+                else:
+                    name, icon = propose_category(feats)
+                    ex = next((c for c in self.cfg.categories if c.name.casefold() == name.casefold()), None)
+                    gk, slug = (("cat", ex.slug), ex.slug) if ex else (("new", name), None)
+                g = groups.setdefault(gk, {"name": name, "icon": icon, "slug": slug, "files": []})
+                g["files"].append([key, str(r.path), st.st_size])
+                n += 1
+            roots_used.append(r.path.name)
+        if not n:
+            return "🧹 Không có file cũ nào cần xếp trong " + (", ".join(roots_used) or "inbox")
+        small = [k for k, g in groups.items() if k[0] == "new" and len(g["files"]) < 3]
+        if len(small) > 1:                          # gộp nhóm lẻ tẻ thành "Khác"
+            other = groups.setdefault(("new", "Khác"), {"name": "Khác", "icon": "🗃", "slug": None, "files": []})
+            for k in small:
+                if k != ("new", "Khác"):
+                    other["files"] += groups.pop(k)["files"]
+        order = sorted(groups.values(), key=lambda g: (g["slug"] is None, -len(g["files"])))
+        self.router.send("inbox", lambda c, t: self.tg.send_message(
+            f"🧹 Dọn file cũ: {n} file trong {', '.join(roots_used)} → {len(order)} nhóm.\n"
+            "Bấm nút dưới từng nhóm: ✅ xếp + backup, 📁 chỉ xếp (không backup), ↪️ chọn thư mục khác, "
+            "✏️ đổi tên thư mục mới, ⏭ bỏ qua. Mỗi lần bạn xếp, tool học thêm để sau tự xếp file mới.", c, t))
+        for g in order:
+            gid = self.state.new_group(g)
+            chat, thread, m = self.router.send("inbox", lambda c, t: self.tg.send_message(
+                self._group_text(self.state.group(gid)), c, t, kb_group(gid)))
+            self.state.update_group(gid, chat=str(chat), thread=thread, msg_id=m["message_id"])
+        log.info("/sort: %d file → %d nhóm", n, len(order))
+        return f"🧹 Đã gửi {len(order)} nhóm ({n} file) vào {TOPIC_INBOX}"
+
+    def _group_text(self, g, footer=""):
+        files = g.files
+        size = sum(f[2] for f in files)
+        names = [Path(f[0]).name for f in files[:6]]
+        more = f" (+{len(files) - 6})" if len(files) > 6 else ""
+        cat = self.cfg.category(g.slug) if g.slug else None
+        target = f"➡️ {cat.label} (thư mục đã có)" if cat else f"🆕 {g.icon} {g.name} (sẽ tạo mới)"
+        tip = ""
+        if g.name == "File cài đặt" and not cat:
+            tip = "\n💡 File cài đặt thường không cần backup → nên chọn 📁 Chỉ xếp hoặc ⏭ Bỏ qua"
+        return (f"{target}\n📦 {len(files)} file · {human(size)}\n"
+                f"Ví dụ: {', '.join(names)}{more}{tip}" + (f"\n\n{footer}" if footer else ""))
+
+    def act_group(self, rest) -> str:
+        gid, _, op = rest.partition(":")
+        g = self.state.group(int(gid)) if gid.isdigit() else None
+        if not g:
+            return "Không tìm thấy nhóm này"
+        if g.status != "open":
+            return "Nhóm này đã xử lý rồi"
+        if op in ("ok", "mv"):
+            return self._run_group(g, backup=op == "ok")
+        if op == "sk":
+            self.state.update_group(g.id, status="skipped")
+            self.tg.edit(g.chat, g.msg_id, self._group_text(g, "⏭ Đã bỏ qua — file để nguyên"), None)
+            return "⏭ Đã bỏ qua nhóm này"
+        if op == "ch":
+            self.tg.edit(g.chat, g.msg_id, self._group_text(g, "↪️ Chọn thư mục cho cả nhóm:"),
+                         kb_group_choose(g.id, self.cfg.categories))
+            return "Chọn thư mục"
+        if op == "bk":
+            self.tg.edit(g.chat, g.msg_id, self._group_text(g), kb_group(g.id))
+            return "↩️"
+        if op.startswith("to:"):
+            cat = self.cfg.category(op[3:])
+            if not cat:
+                return "Thư mục này không còn"
+            self.state.update_group(g.id, slug=cat.slug, name=cat.name, icon=cat.icon)
+            self.tg.edit(g.chat, g.msg_id, self._group_text(self.state.group(g.id)), kb_group(g.id))
+            return f"Nhóm sẽ vào {cat.label}"
+        if op == "rn":
+            m = self.tg.send_message("✏️ Trả lời tin nhắn này bằng TÊN THƯ MỤC cho nhóm "
+                                     f"{g.icon} {g.name} ({len(g.files)} file)\n(có thể gõ emoji trước, vd: 📚 Học tập)",
+                                     g.chat, g.thread,
+                                     markup={"force_reply": True, "input_field_placeholder": "Tên thư mục"})
+            self.state.set_meta(f"grpname:{g.chat}:{m['message_id']}", str(g.id))
+            return "✏️ Gõ tên thư mục để trả lời bot"
+        return "Nút không hợp lệ"
+
+    def _rename_group(self, gid, key, chat, thread, prompt_id, msg_id, text):
+        g = self.state.group(gid)
+        self.state.del_meta(key)
+        if not g or g.status != "open":
+            return self._reply(chat, thread, "Nhóm này đã xử lý rồi")
+        icon, name = parse_category_text(text)
+        name = " ".join(name.split()).rstrip(". ")
+        if not name or len(name) > 40 or NAME_BAD.search(name):
+            self.state.set_meta(key, str(gid))
+            return self._reply(chat, thread, '⚠️ Tên 1–40 ký tự, không chứa < > : " / \\ | ? * [ ] — trả lời lại nhé')
+        ex = next((c for c in self.cfg.categories if c.name.casefold() == name.casefold()), None)
+        if ex:
+            self.state.update_group(gid, slug=ex.slug, name=ex.name, icon=ex.icon)
+        else:
+            self.state.update_group(gid, slug=None, name=name, icon=icon)
+        self.tg.edit(g.chat, g.msg_id, self._group_text(self.state.group(gid)), kb_group(gid))
+        try:
+            self.tg.call("deleteMessages", {"chat_id": chat, "message_ids": [prompt_id, msg_id]}, tries=1)
+        except TelegramFatal:
+            raise
+        except TelegramError:
+            pass
+
+    def _run_group(self, g, backup: bool) -> str:
+        if g.slug and self.cfg.category(g.slug):
+            cat = self.cfg.category(g.slug)
+        else:
+            cat, err, _ = self.add_category(g.name, g.icon)
+            if not cat:
+                return f"⚠️ {err}"
+        moved, skipped, learned = 0, 0, 0
+        for path, root, size in g.files:
+            p, rootp = Path(path), Path(root)
+            try:
+                if os.stat(p).st_size != size:
+                    skipped += 1
+                    continue
+                feats = file_features(rootp, p, size)
+                dest = move_into(rootp, p, cat.folder)
+            except OSError:
+                skipped += 1
+                continue
+            self.state.forget(p)
+            if backup:     # mtime -1: lượt quét sau sẽ upload; 'sorted' để không học lại lần nữa
+                self.state.db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?)",
+                                      (str(dest), size, -1, None, "sorted", _now()))
+            else:
+                self.state.mark(dest, os.stat(dest), None, "kept", commit=False)
+            if learned < MAX_EXAMPLES_PER_GROUP:
+                self.model.add(cat.slug, feats)
+                self.state.db.execute("INSERT INTO examples (slug, feats, path, created_at) VALUES (?,?,?,?)",
+                                      (cat.slug, json.dumps(feats), str(dest), _now()))
+                learned += 1
+            moved += 1
+        self.state.commit()
+        self.state.update_group(g.id, status="done", slug=cat.slug)
+        msg = f"✅ Đã chuyển {moved} file vào {cat.label}" + (
+            " — đang backup dần lên topic" if backup else " (không backup)") + (
+            f"\n⚠️ Bỏ qua {skipped} file đã bị đổi / không còn / đang mở" if skipped else "")
+        self.tg.edit(g.chat, g.msg_id, self._group_text(g, msg), None)
+        log.info("/sort: chuyển %d file vào %s (backup=%s, bỏ qua %d)", moved, cat.folder, backup, skipped)
+        return msg.split("\n")[0]
 
     def act_trash_new(self, q) -> str:
         p = Path(q.path)
@@ -1553,7 +2051,7 @@ class Backup:
                 res = self.ensure_backup("general", q.shown, p, st.st_size, st.st_mtime, q.sha)
                 if res:
                     self.state.add_blob(q.sha, st.st_size, p, res[2], res[0], res[1])
-            self.state.mark(p, st, q.sha, "uploaded" if self.state.blob(q.sha) else "duplicate")
+            self.state.mark(p, st, q.sha, "kept")
         self.state.close_question(q.id)
         try:
             self.tg.edit(q.chat, q.q_msg, self._dup_text(q, "✋ Đã giữ cả hai"), kb_duplicate(q.id, done=True))
@@ -1662,6 +2160,10 @@ def cmd_status(state: State):
     print(f"Đang chờ bạn bấm nút: {state.open_questions()} file")
     for status, cnt in state.db.execute("SELECT status, COUNT(*) FROM files GROUP BY status ORDER BY 2 DESC"):
         print(f"  • {STATUS_LABELS.get(status, status)}: {cnt}")
+    learned = state.db.execute("SELECT slug, COUNT(*) FROM examples GROUP BY slug ORDER BY 2 DESC").fetchall()
+    if learned:
+        print("Đã học từ các lần bạn chọn: " + ", ".join(
+            f"{'để nguyên/không backup' if s == Model.NONE else s}: {n}" for s, n in learned))
     rows = state.db.execute("SELECT path, size, uploaded_at FROM blobs ORDER BY uploaded_at DESC LIMIT 10").fetchall()
     if rows:
         print("10 file gửi gần nhất:")
@@ -1711,6 +2213,7 @@ def main():
     mode.add_argument("--get-chat-id", action="store_true", help="in chat_id của bạn / nhóm")
     mode.add_argument("--test", action="store_true", help="tạo topic + gửi tin nhắn thử")
     mode.add_argument("--status", action="store_true", help="xem đã backup những gì")
+    mode.add_argument("--sort", action="store_true", help="dọn file cũ: gom nhóm + gửi đề xuất thư mục lên Telegram")
     ap.add_argument("--upload-existing", action="store_true",
                     help="thư mục chưa quét lần nào: gửi luôn cả file đang có")
     ap.add_argument("-v", "--verbose", action="store_true", help="log chi tiết")
@@ -1737,6 +2240,10 @@ def main():
         if args.once:
             bk.poll(0, confirm=True)
             bk.scan()
+            return
+        if args.sort:
+            bk.init_roots()
+            print(bk.plan_backlog())
             return
         log.info("tele-backup chạy trên %s, quét mỗi %ds, %d category: %s",
                  HOST, cfg.scan_interval, len(cfg.categories),
