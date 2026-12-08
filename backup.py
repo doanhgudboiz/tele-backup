@@ -1589,8 +1589,15 @@ def cmd_get_chat_id(tg: Telegram):
 def autodetect_chat_id(cfg: Config, tg: Telegram, config_path: Path) -> str:
     """chat_id để trống → tự tìm nhóm (đã bật Topics nếu dùng category) mà bot đang ở,
     rồi ghi luôn vào config.ini."""
-    updates = tg.call("getUpdates", {"timeout": 0, "allowed_updates":
-                                     ["message", "my_chat_member", "callback_query"]}, tries=2) or []
+    try:
+        updates = tg.call("getUpdates", {"timeout": 0, "allowed_updates":
+                                         ["message", "my_chat_member", "callback_query"]}, tries=2) or []
+    except TelegramError as e:
+        if "409" in str(e) or "conflict" in str(e).lower():
+            sys.exit(f"Telegram báo xung đột ({e}).\n→ Bot này đang được chương trình khác dùng (webhook hoặc "
+                     "một tool khác cũng đọc tin nhắn). Mỗi bot chỉ nên dùng cho tele-backup.\n"
+                     "→ Hoặc tự dán chat_id vào config.ini.")
+        raise
     ids = []
     for u in updates:
         for key in ("message", "edited_message", "my_chat_member"):
@@ -1612,7 +1619,9 @@ def autodetect_chat_id(cfg: Config, tg: Telegram, config_path: Path) -> str:
             continue
         found.append(chat)
     if not found:
-        sys.exit("Chưa có chat_id và không tự tìm được nhóm nào.\n"
+        me = tg.call("getMe", tries=2) or {}
+        sys.exit(f"Chưa có chat_id và không tự tìm được nhóm nào "
+                 f"(token là của bot @{me.get('username')}, nhận {len(updates)} cập nhật, thấy {len(ids)} chat).\n"
                  + ("→ Tạo nhóm, bật Chủ đề (Topics), thêm bot làm admin rồi chạy lại.\n" if cfg.use_topics else
                     "→ Mở chat với bot, bấm Start rồi chạy lại.\n")
                  + "→ Hoặc chạy  python backup.py --get-chat-id  rồi tự dán vào config.ini.")
@@ -1632,6 +1641,8 @@ def autodetect_chat_id(cfg: Config, tg: Telegram, config_path: Path) -> str:
 
 def cmd_test(cfg: Config, state: State, tg: Telegram):
     router = Router(cfg, state, tg)
+    me = tg.call("getMe", tries=2) or {}
+    print(f"Bot: @{me.get('username')}   ·   chat_id: {cfg.chat_id}")
     register_commands(tg)
     keys = ["general"]
     if cfg.categories:
