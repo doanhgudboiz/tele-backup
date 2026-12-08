@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
 """
-tele-backup — tự động gửi file mới trong máy lên Telegram (chat riêng với bot của bạn)
-để không bao giờ mất file.
+tele-backup — tự động gửi file mới trong máy lên Telegram để không mất file,
+kèm phân loại theo category do bạn tự tạo (mỗi category = 1 folder trên máy + 1 topic trên Telegram).
+
+Luồng chính:
+  • File mới trong inbox_dirs (Downloads, Desktop…):
+      1. Kiểm tra file đã có sẵn ở chỗ khác trên máy chưa → có thì báo vị trí + nút mở thư mục.
+      2. Khớp luật "auto" của category nào thì tự chuyển vào folder đó và gửi lên topic đó.
+      3. Không thì gửi lên topic "📥 Cần phân loại" kèm nút chọn category. Bấm nút →
+         file được chuyển vào folder category và bản backup được chuyển sang topic tương ứng.
+  • File mới trong folder category → gửi thẳng lên topic của category.
+  • File mới trong watch_dirs → gửi lên topic "🗂 Chung".
 
 Lệnh:
-  python backup.py                    chạy liên tục, quét mỗi scan_interval giây
-  python backup.py --once             quét 1 lần rồi thoát
-  python backup.py --get-chat-id      in chat_id (nhắn /start cho bot trước)
-  python backup.py --test             gửi tin nhắn thử
+  python backup.py                    chạy liên tục
+  python backup.py --once             quét 1 lần (và xử lý các nút đã bấm) rồi thoát
+  python backup.py --get-chat-id      in chat_id của nhóm/chat
+  python backup.py --test             tạo topic + gửi tin thử vào từng topic
   python backup.py --status           xem đã backup những gì
   python backup.py --upload-existing  thư mục chưa quét lần nào: gửi luôn cả file có sẵn
 
@@ -24,10 +33,13 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -35,6 +47,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from types import SimpleNamespace
 
 if sys.version_info < (3, 8):
     sys.exit("Cần Python 3.8 trở lên.")
@@ -46,12 +59,24 @@ LOCK_FILE = BASE_DIR / ".tele-backup.lock"
 HOST = socket.gethostname()
 MB = 1_000_000
 MAX_FAILS = 5      # Telegram từ chối 1 file bao nhiêu lần thì bỏ qua (tới khi file đổi)
-SEND_GAP = 1.1     # giây tối thiểu giữa 2 lần gọi Telegram (tránh bị giới hạn tốc độ)
+SEND_GAP = 1.1     # giây tối thiểu giữa 2 lần gọi Telegram
+POLL_MAX = 25      # long-polling chờ nút bấm tối đa bao nhiêu giây
+INDEX_EVERY = 10   # index_dirs được quét lại sau mỗi bao nhiêu lần quét
+
+TOPIC_INBOX = "📥 Cần phân loại"
+TOPIC_GENERAL = "🗂 Chung"
+ASK_HEADER = "📥 File mới — cho vào đâu?"
 
 STATUS_LABELS = {
     "uploaded": "đã gửi",
     "duplicate": "trùng nội dung (không gửi lại)",
     "baseline": "có sẵn từ đầu (không gửi)",
+    "indexed": "chỉ lập chỉ mục (index_dirs)",
+    "asking": "đang chờ bạn chọn chỗ",
+    "asked": "đã hỏi cho vào đâu",
+    "asked_dup": "báo file đã có trên máy",
+    "auto": "tự xếp theo luật auto",
+    "ignored": "bạn chọn không backup",
     "seen": "đã sửa nhưng không gửi lại",
     "empty": "file rỗng",
     "too_big": "quá lớn, bỏ qua",
@@ -67,12 +92,31 @@ log = logging.getLogger("tele-backup")
 
 # ─────────────────────────────── cấu hình ───────────────────────────────
 @dataclass
+class Category:
+    name: str
+    slug: str
+    icon: str
+    folder: Path
+    auto: list
+    chat_id: str
+
+    @property
+    def label(self) -> str:
+        return f"{self.icon} {self.name}".strip()
+
+
+@dataclass
 class Config:
     token: str
     chat_id: str
     api_base: str
     silent: bool
+    use_topics: bool
+    inbox_dirs: list
     watch_dirs: list
+    index_dirs: list
+    library_dir: Path
+    categories: list
     exclude: list
     exclude_dirs: list
     first_run: str
@@ -81,6 +125,9 @@ class Config:
     settle_seconds: int
     part_mb: float
     max_file_mb: float
+
+    def category(self, slug):
+        return next((c for c in self.categories if c.slug == slug), None)
 
 
 def _lines(value: str) -> list:
@@ -104,6 +151,13 @@ def _expand_dir(raw: str) -> Path:
     return p
 
 
+def slugify(name: str) -> str:
+    s = name.replace("đ", "d").replace("Đ", "D")
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", s).strip("-").lower()[:30]
+    return s or hashlib.sha1(name.encode()).hexdigest()[:8]
+
+
 def load_config(path: Path) -> Config:
     if not path.exists():
         sys.exit(f"Không thấy {path}\n"
@@ -114,12 +168,41 @@ def load_config(path: Path) -> Config:
         if sec not in cp:
             sys.exit(f"config.ini thiếu mục [{sec}]")
     t, b = cp["telegram"], cp["backup"]
+
+    def dirs(key):
+        return list(dict.fromkeys(_expand_dir(d) for d in _lines(b.get(key, fallback=""))))
+
+    library = _expand_dir(b.get("library_dir", fallback="~/TeleBackup"))
+    cats = []
+    for sec in cp.sections():
+        m = re.fullmatch(r"\s*category\s*[:\-]?\s*(.+?)\s*", sec, re.I)
+        if not m:
+            continue
+        s, name = cp[sec], m.group(1)
+        slug = base = slugify(name)
+        n = 2
+        while any(c.slug == slug for c in cats):
+            slug, n = f"{base}-{n}", n + 1
+        folder = s.get("folder", fallback="").strip()
+        cats.append(Category(
+            name=name, slug=slug,
+            icon=s.get("icon", fallback="📁").strip(),
+            folder=_expand_dir(folder) if folder else library / re.sub(r'[<>:"/\\|?*]', "_", name),
+            auto=[x.lower() for x in re.split(r"[\s,;]+", s.get("auto", fallback="")) if x],
+            chat_id=s.get("chat_id", fallback="").strip(),
+        ))
+
     cfg = Config(
         token=t.get("bot_token", fallback="").strip(),
         chat_id=t.get("chat_id", fallback="").strip(),
         api_base=t.get("api_base", fallback="https://api.telegram.org").strip().rstrip("/"),
         silent=t.getboolean("silent", fallback=True),
-        watch_dirs=list(dict.fromkeys(_expand_dir(d) for d in _lines(b.get("watch_dirs", fallback="")))),
+        use_topics=t.getboolean("use_topics", fallback=bool(cats)),
+        inbox_dirs=dirs("inbox_dirs"),
+        watch_dirs=dirs("watch_dirs"),
+        index_dirs=dirs("index_dirs"),
+        library_dir=library,
+        categories=cats,
         exclude=[x.lower() for x in _lines(b.get("exclude", fallback=""))],
         exclude_dirs=[x.lower() for x in _lines(b.get("exclude_dirs", fallback=""))],
         first_run=b.get("first_run", fallback="baseline").strip().lower(),
@@ -135,8 +218,8 @@ def load_config(path: Path) -> Config:
         sys.exit("first_run phải là 'baseline' hoặc 'upload'.")
     if not 0 < cfg.part_mb <= 2000:
         sys.exit("part_mb phải lớn hơn 0 và không quá 2000.")
-    if not cfg.watch_dirs:
-        sys.exit("watch_dirs đang trống — thêm ít nhất 1 thư mục cần theo dõi.")
+    if not (cfg.inbox_dirs or cfg.watch_dirs or cfg.categories):
+        sys.exit("Chưa có thư mục nào để theo dõi (inbox_dirs / watch_dirs / category).")
     return cfg
 
 
@@ -146,11 +229,11 @@ class TelegramError(Exception):
 
 
 class NetworkError(TelegramError):
-    """Mất mạng / Telegram không phản hồi — để lần quét sau thử lại."""
+    """Mất mạng / Telegram không phản hồi — để lần sau thử lại."""
 
 
 class TelegramFatal(TelegramError):
-    """Cấu hình sai (token, chat_id) — dừng chương trình."""
+    """Cấu hình sai (token, chat_id, quyền của bot) — dừng chương trình."""
 
 
 def _multipart(fields: dict, field_name: str, filename: str, content: bytes):
@@ -167,6 +250,10 @@ def _multipart(fields: dict, field_name: str, filename: str, content: bytes):
     step = 256 * 1024
     chunks = [bytes(head)] + [view[i:i + step] for i in range(0, len(view), step)] + [tail]
     return chunks, f"multipart/form-data; boundary={boundary}", len(head) + len(content) + len(tail)
+
+
+def _kb(rows):
+    return {"inline_keyboard": rows or []}
 
 
 class Telegram:
@@ -224,8 +311,9 @@ class Telegram:
                     continue
                 if code in (401, 404):
                     raise TelegramFatal(f"bot_token sai ({err}). Kiểm tra lại config.ini.")
-                if code in (400, 403) and ("chat" in desc.lower() or "blocked" in desc.lower()):
-                    raise TelegramFatal(f"{err}\n→ Kiểm tra chat_id và nhớ bấm Start với bot.")
+                if re.search(r"chat not found|bot was blocked|bot was kicked|bot is not a member", desc, re.I):
+                    raise TelegramFatal(f"{err}\n→ Kiểm tra chat_id; bot phải ở trong nhóm/chat đó "
+                                        f"(chat riêng thì bấm Start với bot).")
                 if 400 <= code < 500:
                     raise TelegramError(err)
             if attempt < tries:
@@ -234,13 +322,15 @@ class Telegram:
                 delay = min(delay * 2, 60)
         raise NetworkError(err)
 
-    def send_message(self, text: str):
-        return self.call("sendMessage", {
-            "chat_id": self.cfg.chat_id,
-            "text": text[:4000],
-            "disable_notification": self.cfg.silent,
-            "link_preview_options": {"is_disabled": True},
-        })
+    # --- các hàm tiện dụng ---
+    def send_message(self, text, chat=None, thread=None, buttons=None):
+        p = {"chat_id": chat or self.cfg.chat_id, "text": text[:4000],
+             "disable_notification": self.cfg.silent, "link_preview_options": {"is_disabled": True}}
+        if thread:
+            p["message_thread_id"] = thread
+        if buttons:
+            p["reply_markup"] = _kb(buttons)
+        return self.call("sendMessage", p)
 
     def notify(self, text: str):
         """Gửi thông báo; lỗi mạng thì chỉ ghi log, không làm dừng việc backup."""
@@ -251,14 +341,43 @@ class Telegram:
         except TelegramError as e:
             log.warning("Không gửi được thông báo: %s", e)
 
-    def send_document(self, filename: str, content: bytes, caption: str) -> int:
-        fields = {
-            "chat_id": self.cfg.chat_id,
-            "caption": caption,
-            "disable_notification": "true" if self.cfg.silent else "false",
-        }
+    def send_document(self, filename, content, caption, chat=None, thread=None, buttons=None) -> int:
+        fields = {"chat_id": chat or self.cfg.chat_id, "caption": caption,
+                  "disable_notification": "true" if self.cfg.silent else "false"}
+        if thread:
+            fields["message_thread_id"] = str(thread)
+        if buttons:
+            fields["reply_markup"] = json.dumps(_kb(buttons))
         res = self.call("sendDocument", fields, file=("document", filename, content), timeout=120)
         return res["message_id"]
+
+    def copy_message(self, from_chat, message_id, chat, thread=None, caption=None, buttons=None) -> int:
+        p = {"chat_id": chat, "from_chat_id": from_chat, "message_id": message_id,
+             "disable_notification": self.cfg.silent}
+        if thread:
+            p["message_thread_id"] = thread
+        if caption is not None:
+            p["caption"] = caption
+        if buttons:
+            p["reply_markup"] = _kb(buttons)
+        return self.call("copyMessage", p)["message_id"]
+
+    def edit(self, chat, message_id, text, buttons=None, caption=False):
+        p = {"chat_id": chat, "message_id": message_id, "reply_markup": _kb(buttons)}
+        if caption:
+            p["caption"] = text[:1000]
+            return self.call("editMessageCaption", p, tries=2)
+        p["text"] = text[:4000]
+        p["link_preview_options"] = {"is_disabled": True}
+        return self.call("editMessageText", p, tries=2)
+
+    def answer(self, callback_id, text):
+        try:
+            self.call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:190]}, tries=1)
+        except TelegramFatal:
+            raise
+        except TelegramError:
+            pass  # bấm đã quá lâu → Telegram không nhận câu trả lời nữa, không sao
 
 
 # ─────────────────────────────── trạng thái ───────────────────────────────
@@ -266,8 +385,12 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+Q_COLS = ("id", "kind", "root", "path", "size", "mtime_ns", "sha", "shown", "dup_of",
+          "chat", "thread", "ids", "q_msg", "has_file", "status", "created_at")
+
+
 class State:
-    """Lưu file nào đã thấy / đã gửi trong state.db (SQLite) cạnh script."""
+    """Lưu file nào đã thấy / đã gửi / đang hỏi trong state.db (SQLite) cạnh script."""
 
     def __init__(self, path: Path):
         self.db = sqlite3.connect(str(path))
@@ -279,8 +402,26 @@ class State:
                 sha256 TEXT PRIMARY KEY, size INTEGER, path TEXT,
                 message_ids TEXT, uploaded_at TEXT);
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS questions(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, root TEXT, path TEXT,
+                size INTEGER, mtime_ns INTEGER, sha TEXT, shown TEXT, dup_of TEXT,
+                chat TEXT, thread INTEGER, ids TEXT, q_msg INTEGER, has_file INTEGER,
+                status TEXT, created_at TEXT);
+            CREATE INDEX IF NOT EXISTS files_size ON files(size);
+            CREATE INDEX IF NOT EXISTS files_sha ON files(sha256);
+            CREATE INDEX IF NOT EXISTS questions_sha ON questions(sha, status);
         """)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(blobs)")}
+        if "chat" not in cols:                       # nâng cấp state.db của bản 1
+            self.db.execute("ALTER TABLE blobs ADD COLUMN chat TEXT")
+        if "thread" not in cols:
+            self.db.execute("ALTER TABLE blobs ADD COLUMN thread INTEGER")
+        self.db.commit()
 
+    def commit(self):
+        self.db.commit()
+
+    # --- files ---
     def known(self) -> dict:
         return {p: (s, m) for p, s, m in self.db.execute("SELECT path, size, mtime_ns FROM files")}
 
@@ -290,14 +431,40 @@ class State:
         if commit:
             self.db.commit()
 
-    def has_blob(self, sha) -> bool:
-        return self.db.execute("SELECT 1 FROM blobs WHERE sha256=?", (sha,)).fetchone() is not None
-
-    def add_blob(self, sha, size, path, message_ids):
-        self.db.execute("INSERT OR REPLACE INTO blobs VALUES (?,?,?,?,?)",
-                        (sha, size, str(path), json.dumps(message_ids), _now()))
+    def forget(self, path):
+        self.db.execute("DELETE FROM files WHERE path=?", (str(path),))
         self.db.commit()
 
+    def same_size(self, size, exclude):
+        return self.db.execute("SELECT path, mtime_ns, sha256 FROM files WHERE size=? AND path<>? LIMIT 200",
+                               (size, str(exclude))).fetchall()
+
+    def set_sha(self, path, sha):
+        self.db.execute("UPDATE files SET sha256=? WHERE path=?", (sha, str(path)))
+        self.db.commit()
+
+    def paths_with_sha(self, prefix):
+        return [r[0] for r in self.db.execute("SELECT path FROM files WHERE sha256 LIKE ?", (prefix + "%",))]
+
+    # --- bản backup trên Telegram ---
+    def blob(self, sha):
+        r = self.db.execute("SELECT sha256, size, path, message_ids, chat, thread FROM blobs WHERE sha256=?",
+                            (sha,)).fetchone()
+        if not r:
+            return None
+        return SimpleNamespace(sha=r[0], size=r[1], path=r[2], ids=json.loads(r[3] or "[]"),
+                               chat=r[4], thread=r[5])
+
+    def add_blob(self, sha, size, path, ids, chat, thread):
+        self.db.execute("INSERT OR REPLACE INTO blobs (sha256, size, path, message_ids, uploaded_at, chat, thread) "
+                        "VALUES (?,?,?,?,?,?,?)", (sha, size, str(path), json.dumps(ids), _now(), str(chat), thread))
+        self.db.commit()
+
+    def drop_blob(self, sha):
+        self.db.execute("DELETE FROM blobs WHERE sha256=?", (sha,))
+        self.db.commit()
+
+    # --- meta ---
     def meta(self, key):
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row[0] if row else None
@@ -306,8 +473,107 @@ class State:
         self.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, value))
         self.db.commit()
 
-    def commit(self):
+    def del_meta(self, key):
+        self.db.execute("DELETE FROM meta WHERE key=?", (key,))
         self.db.commit()
+
+    # --- câu hỏi "cho vào đâu?" ---
+    def new_question(self, kind, root, path, st, sha, shown, dup_of=None) -> int:
+        cur = self.db.execute(
+            "INSERT INTO questions (kind, root, path, size, mtime_ns, sha, shown, dup_of, status, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,'open',?)",
+            (kind, str(root), str(path), st.st_size, st.st_mtime_ns, sha, shown,
+             str(dup_of) if dup_of else None, _now()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def set_question_msgs(self, qid, chat, thread, ids, q_msg, has_file):
+        self.db.execute("UPDATE questions SET chat=?, thread=?, ids=?, q_msg=?, has_file=? WHERE id=?",
+                        (str(chat), thread, json.dumps(ids), q_msg, int(has_file), qid))
+        self.db.commit()
+
+    def _q(self, row):
+        if not row:
+            return None
+        q = SimpleNamespace(**dict(zip(Q_COLS, row)))
+        q.ids = json.loads(q.ids or "[]")
+        q.has_file = bool(q.has_file)
+        return q
+
+    def question(self, qid):
+        return self._q(self.db.execute(f"SELECT {','.join(Q_COLS)} FROM questions WHERE id=?", (qid,)).fetchone())
+
+    def open_question_by_sha(self, sha):
+        return self._q(self.db.execute(
+            f"SELECT {','.join(Q_COLS)} FROM questions WHERE sha=? AND status='open' AND kind='classify' "
+            f"ORDER BY id DESC", (sha,)).fetchone())
+
+    def close_question(self, qid, status="done"):
+        self.db.execute("UPDATE questions SET status=? WHERE id=?", (status, qid))
+        self.db.commit()
+
+    def drop_question(self, qid):
+        self.db.execute("DELETE FROM questions WHERE id=?", (qid,))
+        self.db.commit()
+
+    def open_questions(self) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM questions WHERE status='open'").fetchone()[0]
+
+
+# ─────────────────────────────── topic ───────────────────────────────
+def _topic_gone(err) -> bool:
+    return bool(re.search(r"thread not found|topic.{0,20}(deleted|not found|closed)|TOPIC_", str(err), re.I))
+
+
+class Router:
+    """Chọn chat/topic cho từng loại: 'inbox', 'general', 'cat:<slug>'. Tự tạo topic khi cần."""
+
+    def __init__(self, cfg: Config, state: State, tg: Telegram):
+        self.cfg, self.state, self.tg = cfg, state, tg
+
+    def title(self, key) -> str:
+        if key.startswith("cat:"):
+            cat = self.cfg.category(key[4:])
+            return cat.label if cat else key
+        return TOPIC_INBOX if key == "inbox" else TOPIC_GENERAL
+
+    def target(self, key):
+        if key.startswith("cat:"):
+            cat = self.cfg.category(key[4:])
+            if cat and cat.chat_id:
+                return cat.chat_id, None
+        chat = self.cfg.chat_id
+        if not self.cfg.use_topics:
+            return chat, None
+        mk = f"topic:{chat}:{key}"
+        tid = self.state.meta(mk)
+        if tid is None:
+            try:
+                res = self.tg.call("createForumTopic", {"chat_id": chat, "name": self.title(key)[:128]})
+            except (NetworkError, TelegramFatal):
+                raise
+            except TelegramError as e:
+                raise TelegramFatal(
+                    f"Không tạo được topic «{self.title(key)}» ({e}).\n"
+                    "→ chat_id phải là NHÓM đã bật Chủ đề (Topics), bot là admin có quyền 'Quản lý chủ đề'.\n"
+                    "→ Không muốn dùng topic thì đặt use_topics = no trong config.ini.")
+            tid = res["message_thread_id"]
+            self.state.set_meta(mk, str(tid))
+            log.info("Đã tạo topic %s", self.title(key))
+        return chat, int(tid)
+
+    def send(self, key, fn):
+        """Gọi fn(chat, thread); topic bị xoá thì tạo lại rồi thử lại 1 lần. Trả về (chat, thread, kết quả)."""
+        chat, thread = self.target(key)
+        try:
+            return chat, thread, fn(chat, thread)
+        except TelegramError as e:
+            if not thread or not _topic_gone(e) or isinstance(e, NetworkError):
+                raise
+            log.warning("Topic %s không còn — tạo lại", self.title(key))
+            self.state.del_meta(f"topic:{chat}:{key}")
+            chat, thread = self.target(key)
+            return chat, thread, fn(chat, thread)
 
 
 # ─────────────────────────────── quét file ───────────────────────────────
@@ -315,9 +581,24 @@ class FileChanged(Exception):
     """File đang bị ghi / thay đổi trong lúc đọc."""
 
 
+@dataclass
+class Root:
+    path: Path
+    kind: str                 # inbox | general | category | index
+    cat: Category = None
+
+    @property
+    def route(self) -> str:
+        return f"cat:{self.cat.slug}" if self.kind == "category" else "general"
+
+
 def _match(name: str, patterns: list) -> bool:
     n = name.lower()
     return any(fnmatch.fnmatchcase(n, p) for p in patterns)
+
+
+def _norm(p) -> str:
+    return os.path.normcase(os.path.abspath(str(p)))
 
 
 def _is_junction(entry) -> bool:
@@ -338,10 +619,11 @@ def _is_tool_dir(path: Path) -> bool:
         return False
 
 
-def iter_files(cfg: Config, roots):
-    """Duyệt các thư mục, trả về (root, đường_dẫn, stat) của từng file."""
+def iter_files(cfg: Config, roots, skip_dirs=frozenset()):
+    """Duyệt các thư mục gốc, trả về (Root, đường_dẫn, stat) của từng file.
+    Thư mục con nào cũng là 1 gốc riêng (skip_dirs) thì để gốc đó tự quét."""
     for root in roots:
-        stack = [root]
+        stack = [root.path]
         while stack:
             d = stack.pop()
             try:
@@ -358,6 +640,8 @@ def iter_files(cfg: Config, roots):
                         if _match(e.name, cfg.exclude_dirs) or _is_junction(e):
                             continue
                         p = Path(e.path)
+                        if _norm(p) in skip_dirs:
+                            continue
                         if e.name.lower() == BASE_DIR.name.lower() and _is_tool_dir(p):
                             continue  # không tự backup thư mục của tool (log, state.db)
                         stack.append(p)
@@ -398,74 +682,202 @@ def _tg_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def make_caption(shown: str, p: Path, st, sha: str, i: int, total: int) -> str:
+def make_caption(shown: str, p: Path, st, sha: str, i: int, total: int, header: str = None) -> str:
     when = datetime.fromtimestamp(st.st_mtime).strftime("%d/%m/%Y %H:%M")
     ext = p.suffix.lstrip(".").lower()
     tag = f" #{ext}" if re.fullmatch(r"[^\W\d_]\w*", ext) else ""
-    lines = [f"📄 {shown}",
-             f"💾 {human(st.st_size)} · 🖥 {HOST} · 🕒 {when}",
-             f"🔑 {sha[:16]}"]
+    lines = [header] if header else []
+    lines += [f"📄 {shown}",
+              f"💾 {human(st.st_size)} · 🖥 {HOST} · 🕒 {when}",
+              f"🔑 {sha[:16]}"]
     if total > 1:
         lines.append(f"🧩 Phần {i}/{total} — tải đủ {total} phần rồi chạy join_parts.py để ghép")
     lines.append("#backup" + tag)
+    first = 1 if header else 0
     text = "\n".join(lines)
     over = _tg_len(text) - 1000        # caption tối đa 1024 ký tự
     if over > 0:
-        lines[0] = "📄 …" + shown[over + 1:]
+        lines[first] = "📄 …" + shown[over + 1:]
         text = "\n".join(lines)
     return text
 
 
+# ─────────────────────────────── thao tác trên máy ───────────────────────────────
+def reveal(path: Path):
+    """Mở thư mục chứa file và chọn sẵn (tô sáng) đúng file đó."""
+    p = str(path)
+    if os.name == "nt":
+        subprocess.Popen(f'explorer /select,"{p}"')
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", p])
+    else:
+        try:
+            subprocess.run(["dbus-send", "--session", "--dest=org.freedesktop.FileManager1",
+                            "--type=method_call", "/org/freedesktop/FileManager1",
+                            "org.freedesktop.FileManager1.ShowItems",
+                            f"array:string:{Path(p).as_uri()}", "string:"],
+                           check=True, timeout=5, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            subprocess.Popen(["xdg-open", str(Path(p).parent)])
+
+
+def to_trash(path: Path):
+    """Chuyển file vào Thùng rác (khôi phục lại được), không xoá vĩnh viễn."""
+    p = str(path)
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT),
+                        ("pFrom", wintypes.LPCWSTR), ("pTo", wintypes.LPCWSTR),
+                        ("fFlags", ctypes.c_uint), ("fAnyOperationsAborted", wintypes.BOOL),
+                        ("hNameMappings", ctypes.c_uint), ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+        FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 3, 4, 16, 64, 1024
+        op = SHFILEOPSTRUCTW(None, FO_DELETE, p + "\0", None,
+                             FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI, False, 0, None)
+        r = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        if r or op.fAnyOperationsAborted:
+            raise OSError(f"không chuyển được vào Thùng rác (mã {r})")
+    elif sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", f'tell application "Finder" to delete POSIX file "{p}"'],
+                       check=True, capture_output=True)
+    else:
+        try:
+            subprocess.run(["gio", "trash", p], check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise OSError(f"không chuyển được vào Thùng rác ({e})")
+
+
+def move_into(root: Path, p: Path, folder: Path) -> Path:
+    """Chuyển p vào folder, giữ nguyên thư mục con tính từ root; trùng tên thì thêm (1), (2)…"""
+    try:
+        sub = p.parent.relative_to(root)
+    except ValueError:
+        sub = Path()
+    target = folder / sub
+    target.mkdir(parents=True, exist_ok=True)
+    dest = target / p.name
+    i = 1
+    while dest.exists():
+        dest = target / f"{p.stem} ({i}){p.suffix}"
+        i += 1
+    shutil.move(str(p), str(dest))
+    return dest
+
+
+# ─────────────────────────────── bàn phím nút bấm ───────────────────────────────
+def _btn(text, data):
+    return {"text": text, "callback_data": data[:64]}
+
+
+def kb_open(sha):
+    return [[_btn("📂 Mở trên máy", f"o:{sha[:24]}")]]
+
+
+def kb_classify(qid, cats, sha):
+    rows, row = [], []
+    for c in cats:
+        row.append(_btn(c.label, f"c:{qid}:{c.slug}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([_btn("📌 Để nguyên chỗ cũ", f"k:{qid}"), _btn("🚫 Không backup", f"s:{qid}")])
+    rows.append([_btn("📂 Mở trên máy", f"o:{sha[:24]}")])
+    return rows
+
+
+def kb_duplicate(qid, done=False):
+    rows = [[_btn("📂 Mở file có sẵn", f"O:{qid}")]]
+    if not done:
+        rows.append([_btn("🗑 Xoá bản mới tải", f"d:{qid}"), _btn("✋ Giữ cả hai", f"g:{qid}")])
+    return rows
+
+
+# ─────────────────────────────── bộ não ───────────────────────────────
 class Backup:
     def __init__(self, cfg: Config, state: State, tg: Telegram, once=False, upload_existing=False):
         self.cfg, self.state, self.tg = cfg, state, tg
+        self.router = Router(cfg, state, tg)
         self.once = once
         self.upload_existing = upload_existing
         self.pending = {}          # file mới/đổi thấy ở lần quét trước: path -> (size, mtime)
         self.fails = {}            # path -> số lần Telegram từ chối
         self.warned = set()
+        self.scan_no = 0
+        self.offset = 0
+        self.roots = self._build_roots()
+        self.skip_dirs = {_norm(r.path) for r in self.roots}
+        self.allowed_chats = {str(cfg.chat_id)} | {str(c.chat_id) for c in cfg.categories if c.chat_id}
 
+    def _build_roots(self):
+        items = [Root(c.folder, "category", c) for c in self.cfg.categories]
+        items += [Root(d, "inbox" if self.cfg.categories else "general") for d in self.cfg.inbox_dirs]
+        items += [Root(d, "general") for d in self.cfg.watch_dirs]
+        items += [Root(d, "index") for d in self.cfg.index_dirs]
+        seen = {}
+        for r in items:                # trùng thư mục: category > inbox > chung > index
+            seen.setdefault(_norm(r.path), r)
+        return list(seen.values())
+
+    # ---------- quét ----------
     def init_roots(self) -> list:
-        """Trả về các thư mục đang tồn tại; thư mục mới thấy lần đầu thì ghi nhận file có sẵn."""
-        roots = []
-        for root in self.cfg.watch_dirs:
-            if not root.is_dir():
-                if root not in self.warned:
-                    log.warning("Không thấy thư mục %s — bỏ qua (sẽ kiểm tra lại)", root)
-                    self.warned.add(root)
+        roots, fresh = [], []
+        for r in self.roots:
+            if r.kind == "category" and not r.path.exists():
+                try:
+                    r.path.mkdir(parents=True, exist_ok=True)
+                    log.info("Đã tạo folder %s", r.path)
+                except OSError as e:
+                    log.warning("Không tạo được folder %s: %s", r.path, e)
+            if not r.path.is_dir():
+                if r.path not in self.warned:
+                    log.warning("Không thấy thư mục %s — bỏ qua (sẽ kiểm tra lại)", r.path)
+                    self.warned.add(r.path)
                 continue
-            self.warned.discard(root)
-            key = f"root:{root}"
+            self.warned.discard(r.path)
+            key = f"root:{r.path}"
             if self.state.meta(key) is None:
-                if self.upload_existing or self.cfg.first_run == "upload":
+                if r.kind != "index" and (self.upload_existing or self.cfg.first_run == "upload"):
                     self.state.set_meta(key, "upload")
-                    log.info("Thư mục mới %s: sẽ gửi cả file đang có", root)
+                    log.info("Thư mục mới %s: sẽ gửi cả file đang có", r.path)
                 else:
+                    status = "indexed" if r.kind == "index" else "baseline"
                     n = 0
-                    for _, p, st in iter_files(self.cfg, [root]):
-                        self.state.mark(p, st, None, "baseline", commit=False)
+                    for _, p, st in iter_files(self.cfg, [r], self.skip_dirs):
+                        self.state.mark(p, st, None, status, commit=False)
                         n += 1
                     self.state.commit()
-                    self.state.set_meta(key, "baseline")
-                    log.info("Thư mục mới %s: ghi nhận %d file có sẵn (không gửi)", root, n)
-                    self.tg.notify(f"🟢 tele-backup ({HOST}) bắt đầu theo dõi:\n{root}\n"
-                                   f"Đã ghi nhận {n} file có sẵn — từ giờ file mới hoặc vừa sửa "
-                                   f"sẽ được gửi lên đây.")
-            roots.append(root)
+                    self.state.set_meta(key, status)
+                    log.info("Thư mục mới %s (%s): ghi nhận %d file có sẵn", r.path, r.kind, n)
+                    fresh.append(f"• {r.path} — {n} file có sẵn")
+            roots.append(r)
+        if fresh:
+            self.tg.notify(f"🟢 tele-backup ({HOST}) bắt đầu theo dõi:\n" + "\n".join(fresh) +
+                           "\nFile có sẵn chỉ được ghi nhận; từ giờ file mới hoặc vừa sửa sẽ được gửi lên.")
         return roots
 
     def scan(self) -> Counter:
+        self.scan_no += 1
         roots = self.init_roots()
+        do_index = self.once or self.scan_no % INDEX_EVERY == 1
+        roots = [r for r in roots if r.kind != "index" or do_index]
         known = self.state.known()
         now = time.time()
         stats = Counter()
         pending = {}
         try:
-            for root, p, st in iter_files(self.cfg, roots):
+            for root, p, st in iter_files(self.cfg, roots, self.skip_dirs):
                 key = str(p)
                 sig = (st.st_size, st.st_mtime_ns)
                 prev = known.get(key)
                 if prev == sig:
+                    continue
+                if root.kind == "index":
+                    self.state.mark(p, st, None, "indexed", commit=False)
                     continue
                 if prev is not None and not self.cfg.upload_modified:
                     self.state.mark(p, st, None, "seen")
@@ -476,14 +888,19 @@ class Backup:
                         not self.once and self.pending.get(key) != sig):
                     stats["waiting"] += 1
                     continue
-                result = self.process(root, p, st)
+                if root.kind == "inbox":
+                    result = self.process_inbox(root, p, st)
+                else:
+                    result = self.process(root, p, st)
                 stats[result] += 1
                 if result not in ("busy", "error"):
                     pending.pop(key, None)
         except NetworkError as e:
             stats["offline"] += 1
-            log.warning("Không kết nối được Telegram (%s) — lần quét sau sẽ thử lại", e)
+            log.warning("Không kết nối được Telegram (%s) — lần sau sẽ thử lại", e)
             pending = {**self.pending, **pending}
+        finally:
+            self.state.commit()
         self.pending = pending
 
         done = {k: v for k, v in stats.items() if k != "waiting"}
@@ -495,93 +912,452 @@ class Backup:
                      if stats["waiting"] else "")
         return stats
 
-    def process(self, root: Path, p: Path, st) -> str:
-        key = str(p)
+    def _precheck(self, root, p, st):
+        """Kiểm tra chung trước khi xử lý. Trả về (kết_quả_dừng, sha)."""
         if st.st_size == 0:
             self.state.mark(p, st, None, "empty")
-            return "empty"
-        if st.st_size > self.cfg.max_file_mb * MB:
+            return "empty", None
+        try:
+            return None, sha256_stable(p)
+        except (OSError, FileChanged) as e:
+            self._busy(p, e)
+            return "busy", None
+
+    def _too_big(self, size) -> bool:
+        return size > self.cfg.max_file_mb * MB
+
+    def _upload_failed(self, p, st, sha, shown, e) -> str:
+        key = str(p)
+        n = self.fails.get(key, 0) + 1
+        self.fails[key] = n
+        log.error("Gửi %s thất bại (lần %d): %s", p, n, e)
+        if n >= MAX_FAILS:
+            self.fails.pop(key, None)
+            self.state.mark(p, st, sha, "failed")
+            self.tg.notify(f"❌ Không gửi được (đã thử {n} lần):\n{shown}\n{e}")
+        return "error"
+
+    def process(self, root: Root, p: Path, st) -> str:
+        """File mới trong folder category / watch_dirs → gửi thẳng lên topic tương ứng."""
+        shown = show_path(root.path, p)
+        if self._too_big(st.st_size):
             self.state.mark(p, st, None, "too_big")
             log.warning("Bỏ qua file quá lớn %s (%s)", p, human(st.st_size))
             self.tg.notify(f"⚠️ Bỏ qua file quá lớn ({human(st.st_size)} > {self.cfg.max_file_mb:g} MB):\n"
-                           f"{show_path(root, p)}\nTăng max_file_mb trong config.ini nếu muốn gửi.")
+                           f"{shown}\nTăng max_file_mb trong config.ini nếu muốn gửi.")
             return "too_big"
-        try:
-            sha = sha256_stable(p)
-        except (OSError, FileChanged) as e:
-            self._busy(p, e)
-            return "busy"
-        if self.state.has_blob(sha):
+        stop, sha = self._precheck(root, p, st)
+        if stop:
+            return stop
+        if self.state.blob(sha):
+            q = self.state.open_question_by_sha(sha)
+            if q:   # file đang chờ phân loại đã được bạn tự tay chuyển vào đây
+                self._relocate(q, root.route, shown, p, st)
+                self._tidy_inbox(q, f"✅ Bạn đã tự chuyển file vào {self.router.title(root.route)}")
+                self.state.close_question(q.id)
+                if q.path != str(p) and not os.path.exists(q.path):
+                    self.state.forget(q.path)
+                self.state.mark(p, st, sha, "uploaded")
+                log.info("File chờ phân loại đã được chuyển tay vào %s: %s", root.path, p)
+                return "uploaded"
             self.state.mark(p, st, sha, "duplicate")
             log.info("Trùng nội dung với file đã gửi, bỏ qua: %s", p)
             return "duplicate"
         try:
-            ids = self.upload(root, p, st, sha)
+            chat, thread, ids = self.upload(shown, p, st, sha, root.route, buttons=kb_open(sha))
         except NetworkError:
             raise
         except (OSError, FileChanged) as e:
             self._busy(p, e)
             return "busy"
         except TelegramError as e:
-            n = self.fails.get(key, 0) + 1
-            self.fails[key] = n
-            log.error("Gửi %s thất bại (lần %d): %s", p, n, e)
-            if n >= MAX_FAILS:
-                self.fails.pop(key, None)
-                self.state.mark(p, st, sha, "failed")
-                self.tg.notify(f"❌ Không gửi được (đã thử {n} lần):\n{show_path(root, p)}\n{e}")
-            return "error"
-        self.fails.pop(key, None)
-        self.state.add_blob(sha, st.st_size, p, ids)
+            return self._upload_failed(p, st, sha, shown, e)
+        self.fails.pop(str(p), None)
+        self.state.add_blob(sha, st.st_size, p, ids, chat, thread)
         self.state.mark(p, st, sha, "uploaded")
-        log.info("Đã gửi %s (%s%s)", p, human(st.st_size), f", {len(ids)} phần" if len(ids) > 1 else "")
+        log.info("Đã gửi %s → %s (%s)", p, self.router.title(root.route), human(st.st_size))
         return "uploaded"
+
+    def process_inbox(self, root: Root, p: Path, st) -> str:
+        """File mới trong inbox: dò trùng → luật auto → hỏi cho vào đâu."""
+        shown = show_path(root.path, p)
+        stop, sha = self._precheck(root, p, st)
+        if stop:
+            return stop
+        try:
+            # 1) File này đã có ở chỗ khác trên máy chưa?
+            dup = self.find_local_copy(p, st.st_size, sha)
+            if dup:
+                self.ask_duplicate(root, p, st, sha, shown, dup)
+                log.info("%s đã có sẵn trên máy tại %s — đã hỏi", p, dup)
+                return "asked_dup"
+            # 2) Khớp luật auto của category nào?
+            cat = next((c for c in self.cfg.categories if c.auto and _match(p.name, c.auto)), None)
+            if cat:
+                dest = move_into(root.path, p, cat.folder)
+                self.state.forget(p)
+                st2 = os.stat(dest)
+                res = self.ensure_backup(f"cat:{cat.slug}", show_path(cat.folder, dest), dest,
+                                         st2.st_size, st2.st_mtime, sha)
+                if res:
+                    self.state.add_blob(sha, st2.st_size, dest, res[2], res[0], res[1])
+                self.state.mark(dest, st2, sha, "uploaded" if res else "too_big")
+                log.info("Tự xếp %s → %s", p, dest)
+                return "auto"
+            # 3) Hỏi
+            self.ask_classify(root, p, st, sha, shown)
+            log.info("Đã hỏi cho vào đâu: %s", p)
+            return "asked"
+        except NetworkError:
+            raise
+        except (OSError, FileChanged) as e:
+            self._busy(p, e)
+            return "busy"
+        except TelegramError as e:
+            return self._upload_failed(p, st, sha, shown, e)
 
     def _busy(self, p, err):
         level = logging.DEBUG if str(p) in self.warned else logging.INFO
         log.log(level, "Chưa đọc được %s (%s) — thử lại sau", p, err)
         self.warned.add(str(p))
 
-    def upload(self, root: Path, p: Path, st, sha: str) -> list:
+    # ---------- dò file đã có trên máy ----------
+    def find_local_copy(self, p: Path, size: int, sha: str):
+        """Tìm file khác trên máy (trong các thư mục đang theo dõi / index) có cùng nội dung."""
+        for path, mtime_ns, known_sha in self.state.same_size(size, p):
+            try:
+                st = os.stat(path)
+            except OSError:
+                self.state.forget(path)       # file đã bị xoá
+                continue
+            if st.st_size != size:
+                continue
+            s = known_sha if (known_sha and st.st_mtime_ns == mtime_ns) else None
+            if s is None:
+                try:
+                    s = sha256_stable(Path(path))
+                except (OSError, FileChanged):
+                    continue
+                if st.st_mtime_ns == mtime_ns:
+                    self.state.set_sha(path, s)
+            if s == sha:
+                return Path(path)
+        return None
+
+    # ---------- gửi file ----------
+    def upload(self, shown, p: Path, st, sha: str, key: str, header=None, buttons=None):
+        """Gửi file (cắt nhiều phần nếu lớn) vào topic key. Trả về (chat, thread, message_ids)."""
         part = int(self.cfg.part_mb * MB)
         total = max(1, -(-st.st_size // part))
-        shown = show_path(root, p)
-        h = hashlib.sha256()
-        ids = []
-        with open(p, "rb") as f:
-            for i in range(1, total + 1):
-                chunk = f.read(part)
-                if not chunk:
-                    raise FileChanged("file bị cắt ngắn trong lúc gửi")
-                h.update(chunk)
-                if i == total and (f.read(1) or h.hexdigest() != sha):
-                    raise FileChanged("nội dung đổi trong lúc gửi")
-                name = p.name if total == 1 else f"{p.name}.part{i:03d}of{total:03d}"
-                ids.append(self.tg.send_document(name, chunk, make_caption(shown, p, st, sha, i, total)))
-        return ids
+
+        def do(chat, thread):
+            h = hashlib.sha256()
+            ids = []
+            with open(p, "rb") as f:
+                for i in range(1, total + 1):
+                    chunk = f.read(part)
+                    if not chunk:
+                        raise FileChanged("file bị cắt ngắn trong lúc gửi")
+                    h.update(chunk)
+                    if i == total and (f.read(1) or h.hexdigest() != sha):
+                        raise FileChanged("nội dung đổi trong lúc gửi")
+                    name = p.name if total == 1 else f"{p.name}.part{i:03d}of{total:03d}"
+                    ids.append(self.tg.send_document(
+                        name, chunk, make_caption(shown, p, st, sha, i, total, header),
+                        chat, thread, buttons if i == total else None))
+            return ids
+
+        return self.router.send(key, do)
+
+    def ensure_backup(self, key, shown, p: Path, size, mtime, sha, src=None):
+        """Đảm bảo topic key có bản backup của nội dung sha: copy từ tin nhắn có sẵn (src hoặc blob),
+        không được thì gửi lại từ file trên máy. Trả về (chat, thread, ids) hoặc None."""
+        if src is None:
+            blob = self.state.blob(sha)
+            if blob and blob.ids:
+                src = (blob.chat or self.cfg.chat_id, blob.ids)
+        if src and src[1]:
+            fake_st = SimpleNamespace(st_size=size, st_mtime=mtime)
+            total = len(src[1])
+
+            def do(chat, thread):
+                return [self.tg.copy_message(src[0], mid, chat, thread,
+                                             make_caption(shown, p, fake_st, sha, i, total),
+                                             kb_open(sha) if i == total else None)
+                        for i, mid in enumerate(src[1], 1)]
+            try:
+                return self.router.send(key, do)
+            except (NetworkError, TelegramFatal):
+                raise
+            except TelegramError as e:
+                log.warning("Không copy được tin nhắn cũ (%s) — gửi lại từ máy", e)
+        if p and p.exists() and 0 < size and not self._too_big(size):
+            return self.upload(shown, p, os.stat(p), sha, key, buttons=kb_open(sha))
+        return None
+
+    def _relocate(self, q, key, shown, p, st):
+        """Chuyển bản backup của câu hỏi q (đang ở topic Cần phân loại) sang topic key."""
+        src = (q.chat, q.ids) if q.has_file else None
+        res = self.ensure_backup(key, shown, Path(p), st.st_size, st.st_mtime, q.sha, src)
+        if res:
+            self.state.add_blob(q.sha, st.st_size, p, res[2], res[0], res[1])
+        return res
+
+    def _tidy_inbox(self, q, done_text):
+        """Xoá tin nhắn đã xử lý khỏi topic Cần phân loại (không xoá được thì đánh dấu đã xong)."""
+        try:
+            self.tg.call("deleteMessages", {"chat_id": q.chat, "message_ids": q.ids}, tries=2)
+            return
+        except (NetworkError, TelegramFatal):
+            raise
+        except TelegramError as e:
+            log.debug("Không xoá được tin nhắn cũ: %s", e)
+        try:
+            self.tg.edit(q.chat, q.q_msg, f"{done_text}\n📄 {q.shown}", None, caption=q.has_file)
+        except (NetworkError, TelegramFatal):
+            raise
+        except TelegramError:
+            pass
+
+    # ---------- hỏi ----------
+    def ask_classify(self, root, p, st, sha, shown):
+        qid = self.state.new_question("classify", root.path, p, st, sha, shown)
+        kb = kb_classify(qid, self.cfg.categories, sha)
+        try:
+            blob = self.state.blob(sha)
+            if blob or self._too_big(st.st_size):
+                extra = ("☁️ Nội dung này đã có trên Telegram" if blob else
+                         f"⚠️ File quá lớn để backup (> {self.cfg.max_file_mb:g} MB) — chỉ sắp xếp trên máy")
+                text = f"{ASK_HEADER}\n📄 {shown}\n💾 {human(st.st_size)} · 🖥 {HOST}\n{extra}"
+                chat, thread, m = self.router.send("inbox", lambda c, t: self.tg.send_message(text, c, t, kb))
+                self.state.set_question_msgs(qid, chat, thread, [m["message_id"]], m["message_id"], False)
+            else:
+                chat, thread, ids = self.upload(shown, p, st, sha, "inbox", header=ASK_HEADER, buttons=kb)
+                self.state.add_blob(sha, st.st_size, p, ids, chat, thread)
+                self.state.set_question_msgs(qid, chat, thread, ids, ids[-1], True)
+        except BaseException:
+            self.state.drop_question(qid)
+            raise
+        self.state.mark(p, st, sha, "asking")
+
+    def _dup_text(self, q, footer=""):
+        blob = self.state.blob(q.sha)
+        return ("♻️ File vừa tải đã có sẵn trên máy\n"
+                f"📄 Mới: {q.shown}\n"
+                f"📁 Có sẵn: {q.dup_of}\n"
+                + ("☁️ Nội dung đã có trên Telegram" if blob else "⚠️ Nội dung chưa có trên Telegram")
+                + (f"\n{footer}" if footer else ""))
+
+    def ask_duplicate(self, root, p, st, sha, shown, dup):
+        qid = self.state.new_question("duplicate", root.path, p, st, sha, shown, dup_of=dup)
+        try:
+            q = self.state.question(qid)
+            chat, thread, m = self.router.send(
+                "inbox", lambda c, t: self.tg.send_message(self._dup_text(q), c, t, kb_duplicate(qid)))
+            self.state.set_question_msgs(qid, chat, thread, [m["message_id"]], m["message_id"], False)
+        except BaseException:
+            self.state.drop_question(qid)
+            raise
+        self.state.mark(p, st, sha, "asking")
+
+    # ---------- nút bấm ----------
+    def poll(self, timeout: int, confirm=False):
+        """Nhận các lần bấm nút từ Telegram (long polling).
+        Offset chỉ giữ trong bộ nhớ: Telegram tự giữ các lần bấm chưa xác nhận (tới 24h),
+        nên khởi động lại vẫn nhận được mà không sợ lệch số thứ tự update."""
+        updates = self.tg.call("getUpdates", {"offset": self.offset, "timeout": timeout,
+                                              "allowed_updates": ["callback_query"]},
+                               timeout=timeout + 15, tries=2) or []
+        for u in updates:
+            self.offset = u["update_id"] + 1
+            cq = u.get("callback_query")
+            if not cq:
+                continue
+            try:
+                self.on_callback(cq)
+            except (TelegramFatal, NetworkError):
+                raise
+            except Exception:
+                log.exception("Lỗi khi xử lý nút bấm %r", cq.get("data"))
+                self.tg.answer(cq["id"], "⚠️ Có lỗi, xem tele-backup.log")
+        if confirm and updates:      # báo Telegram đã xử lý xong (chế độ --once)
+            self.tg.call("getUpdates", {"offset": self.offset, "timeout": 0, "limit": 1}, tries=1)
+
+    def on_callback(self, cq):
+        chat = str(((cq.get("message") or {}).get("chat") or {}).get("id"))
+        if chat not in self.allowed_chats:
+            log.warning("Bỏ qua nút bấm từ chat lạ %s", chat)
+            return
+        data = cq.get("data") or ""
+        action, _, rest = data.partition(":")
+        try:
+            text = self.handle(action, rest)
+        except PermissionError:
+            text = "⚠️ File đang được mở ở chương trình khác — đóng file rồi bấm lại"
+        except FileChanged:
+            text = "⚠️ File đang được ghi — đợi chút rồi bấm lại"
+        except OSError as e:
+            text = f"⚠️ Lỗi trên máy: {e}"
+        log.info("Nút %s → %s", data, text)
+        self.tg.answer(cq["id"], text)
+
+    def handle(self, action, rest) -> str:
+        if action == "o":
+            for path in self.state.paths_with_sha(rest):
+                if os.path.exists(path):
+                    reveal(Path(path))
+                    return f"📂 Đã mở thư mục trên máy {HOST}"
+            return "Không tìm thấy file này trên máy nữa"
+
+        qid, _, arg = rest.partition(":")
+        q = self.state.question(int(qid)) if qid.isdigit() else None
+        if not q:
+            return "Không tìm thấy câu hỏi này"
+        if action == "O":
+            if q.dup_of and os.path.exists(q.dup_of):
+                reveal(Path(q.dup_of))
+                return f"📂 Đã mở chỗ file có sẵn trên máy {HOST}"
+            return "File có sẵn không còn ở đó nữa"
+        if q.status != "open":
+            return "Đã xử lý rồi"
+        if action == "c":
+            cat = self.cfg.category(arg)
+            if not cat:
+                return "Category này không còn trong config.ini"
+            return self.act_classify(q, cat)
+        if action == "k":
+            return self.act_classify(q, None)
+        if action == "s":
+            return self.act_skip(q)
+        if action == "d":
+            return self.act_trash_new(q)
+        if action == "g":
+            return self.act_keep_both(q)
+        return "Nút không hợp lệ"
+
+    def _same_file(self, p: Path, q) -> bool:
+        try:
+            st = os.stat(p)
+        except OSError:
+            return False
+        if st.st_size != q.size:
+            return False
+        return st.st_mtime_ns == q.mtime_ns or sha256_stable(p) == q.sha
+
+    def act_classify(self, q, cat) -> str:
+        """cat = None nghĩa là 'Để nguyên chỗ cũ' → backup vào topic Chung."""
+        p = Path(q.path)
+        key = f"cat:{cat.slug}" if cat else "general"
+        label = self.router.title(key)
+        note, dest = "", None
+        if self._same_file(p, q):
+            dest = move_into(Path(q.root), p, cat.folder) if cat else p
+        elif p.exists():
+            note = " (file trên máy đã bị sửa nên chỉ xếp bản backup)"
+        else:
+            note = " (file không còn trên máy, chỉ xếp bản backup)"
+        here = dest or p
+        shown = show_path(cat.folder, here) if (cat and dest) else q.shown
+        fake_st = SimpleNamespace(st_size=q.size, st_mtime=q.mtime_ns / 1e9)
+        self._relocate(q, key, shown, here, fake_st)
+        self._tidy_inbox(q, f"✅ Đã xếp vào {label}")
+        if dest and dest != p:
+            self.state.forget(p)
+        if dest:
+            self.state.mark(dest, os.stat(dest), q.sha, "uploaded")
+        self.state.close_question(q.id)
+        return f"✅ Đã xếp vào {label}{note}"
+
+    def act_skip(self, q) -> str:
+        if q.has_file:
+            blob = self.state.blob(q.sha)
+            self._tidy_inbox(q, "🚫 Không backup")
+            if blob and blob.ids == q.ids:
+                self.state.drop_blob(q.sha)
+        else:
+            self._tidy_inbox(q, "🚫 Không backup")
+        p = Path(q.path)
+        if p.exists():
+            self.state.mark(p, os.stat(p), q.sha, "ignored")
+        self.state.close_question(q.id)
+        return "🚫 Đã bỏ qua, không backup file này"
+
+    def act_trash_new(self, q) -> str:
+        p = Path(q.path)
+        if p.exists():
+            if not self._same_file(p, q):
+                return "File mới tải đã bị sửa — không xoá để tránh mất dữ liệu"
+            to_trash(p)
+        self.state.forget(p)
+        self.state.close_question(q.id)
+        try:
+            self.tg.edit(q.chat, q.q_msg, self._dup_text(q, "🗑 Đã chuyển bản mới tải vào Thùng rác"),
+                         kb_duplicate(q.id, done=True))
+        except (NetworkError, TelegramFatal):
+            raise
+        except TelegramError:
+            pass
+        return "🗑 Đã chuyển bản mới tải vào Thùng rác"
+
+    def act_keep_both(self, q) -> str:
+        p = Path(q.path)
+        if p.exists():
+            st = os.stat(p)
+            if not self.state.blob(q.sha):          # nội dung chưa có trên Telegram → backup luôn
+                res = self.ensure_backup("general", q.shown, p, st.st_size, st.st_mtime, q.sha)
+                if res:
+                    self.state.add_blob(q.sha, st.st_size, p, res[2], res[0], res[1])
+            self.state.mark(p, st, q.sha, "uploaded" if self.state.blob(q.sha) else "duplicate")
+        self.state.close_question(q.id)
+        try:
+            self.tg.edit(q.chat, q.q_msg, self._dup_text(q, "✋ Đã giữ cả hai"), kb_duplicate(q.id, done=True))
+        except (NetworkError, TelegramFatal):
+            raise
+        except TelegramError:
+            pass
+        return "✋ Đã giữ cả hai file"
 
 
 # ─────────────────────────────── lệnh phụ ───────────────────────────────
 def cmd_get_chat_id(tg: Telegram):
-    updates = tg.call("getUpdates", {"timeout": 0}, tries=2) or []
+    updates = tg.call("getUpdates", {"timeout": 0, "allowed_updates":
+                                     ["message", "my_chat_member", "callback_query"]}, tries=2) or []
     chats = {}
     for u in updates:
-        msg = u.get("message") or u.get("edited_message") or u.get("channel_post") or {}
+        msg = (u.get("message") or u.get("edited_message") or u.get("channel_post")
+               or u.get("my_chat_member") or {})
         if msg.get("chat"):
             chats[msg["chat"]["id"]] = msg["chat"]
     if not chats:
-        print("Chưa thấy tin nhắn nào gửi tới bot.\n"
-              "→ Mở chat với bot trên Telegram, bấm Start (hoặc gửi 1 tin bất kỳ) rồi chạy lại lệnh này.")
+        print("Chưa thấy tin nhắn nào tới bot.\n"
+              "→ Nhóm: thêm bot vào nhóm (hoặc gửi /start@tên_bot trong nhóm) rồi chạy lại lệnh này.\n"
+              "→ Chat riêng: bấm Start với bot rồi chạy lại.")
         return
     for cid, c in chats.items():
         name = c.get("title") or " ".join(filter(None, [c.get("first_name"), c.get("last_name")]))
-        print(f"chat_id = {cid}    ({c.get('type')}: {name or c.get('username', '')})")
-    print("→ Dán số chat_id vào config.ini")
+        forum = "  ✅ đã bật Topics" if c.get("is_forum") else ""
+        print(f"chat_id = {cid}    ({c.get('type')}: {name or c.get('username', '')}){forum}")
+    print("→ Dán số chat_id vào config.ini (dùng category thì lấy id của NHÓM đã bật Topics, dạng -100…)")
+
+
+def cmd_test(cfg: Config, state: State, tg: Telegram):
+    router = Router(cfg, state, tg)
+    keys = ["general"]
+    if cfg.categories:
+        keys = ["inbox", "general"] + [f"cat:{c.slug}" for c in cfg.categories]
+    if not cfg.use_topics:
+        keys = keys[:1]
+    for k in keys:
+        router.send(k, lambda c, t: tg.send_message(
+            f"✅ tele-backup trên {HOST} kết nối OK — {router.title(k)}", c, t))
+        print(f"  ✔ {router.title(k)}")
+    print("Đã gửi tin nhắn thử — mở Telegram kiểm tra nhé.")
 
 
 def cmd_status(state: State):
     n, size = state.db.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM blobs").fetchone()
     print(f"Đã gửi lên Telegram: {n} file ({human(size)})")
+    print(f"Đang chờ bạn bấm nút: {state.open_questions()} file")
     for status, cnt in state.db.execute("SELECT status, COUNT(*) FROM files GROUP BY status ORDER BY 2 DESC"):
         print(f"  • {STATUS_LABELS.get(status, status)}: {cnt}")
     rows = state.db.execute("SELECT path, size, uploaded_at FROM blobs ORDER BY uploaded_at DESC LIMIT 10").fetchall()
@@ -630,8 +1406,8 @@ def main():
                     help="file cấu hình (mặc định: config.ini cạnh script)")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="quét 1 lần rồi thoát")
-    mode.add_argument("--get-chat-id", action="store_true", help="in chat_id của bạn")
-    mode.add_argument("--test", action="store_true", help="gửi tin nhắn thử")
+    mode.add_argument("--get-chat-id", action="store_true", help="in chat_id của bạn / nhóm")
+    mode.add_argument("--test", action="store_true", help="tạo topic + gửi tin nhắn thử")
     mode.add_argument("--status", action="store_true", help="xem đã backup những gì")
     ap.add_argument("--upload-existing", action="store_true",
                     help="thư mục chưa quét lần nào: gửi luôn cả file đang có")
@@ -648,27 +1424,40 @@ def main():
             return cmd_status(State(STATE_DB))
         if not cfg.chat_id:
             sys.exit("Chưa có chat_id trong config.ini → chạy:  python backup.py --get-chat-id")
-        if args.test:
-            tg.send_message(f"✅ tele-backup trên {HOST} đã kết nối OK.\nĐang theo dõi:\n"
-                            + "\n".join(f"• {d}" for d in cfg.watch_dirs))
-            print("Đã gửi tin nhắn thử — mở Telegram kiểm tra nhé.")
-            return
 
+        if args.test:
+            return cmd_test(cfg, State(STATE_DB), tg)
         lock = acquire_lock()  # noqa: F841 — giữ khóa tới khi thoát
-        bk = Backup(cfg, State(STATE_DB), tg, once=args.once, upload_existing=args.upload_existing)
+        state = State(STATE_DB)
+        bk = Backup(cfg, state, tg, once=args.once, upload_existing=args.upload_existing)
         if args.once:
+            bk.poll(0, confirm=True)
             bk.scan()
             return
-        log.info("tele-backup chạy trên %s, quét mỗi %ds: %s",
-                 HOST, cfg.scan_interval, " | ".join(map(str, cfg.watch_dirs)))
+        log.info("tele-backup chạy trên %s, quét mỗi %ds, %d category: %s",
+                 HOST, cfg.scan_interval, len(cfg.categories),
+                 " | ".join(f"{r.kind}:{r.path}" for r in bk.roots))
+        next_scan = 0.0
         while True:
+            if time.monotonic() >= next_scan:
+                try:
+                    bk.scan()
+                except TelegramFatal:
+                    raise
+                except Exception:
+                    log.exception("Lỗi không mong muốn khi quét — sẽ thử lại")
+                next_scan = time.monotonic() + cfg.scan_interval
+            wait = max(1, int(next_scan - time.monotonic()))
             try:
-                bk.scan()
+                bk.poll(min(wait, POLL_MAX))
             except TelegramFatal:
                 raise
+            except TelegramError as e:
+                log.warning("Không nhận được nút bấm (%s)", e)
+                time.sleep(min(wait, 10))
             except Exception:
-                log.exception("Lỗi không mong muốn khi quét — sẽ thử lại")
-            time.sleep(cfg.scan_interval)
+                log.exception("Lỗi không mong muốn khi nhận nút bấm")
+                time.sleep(min(wait, 10))
     except TelegramFatal as e:
         log.error("%s", e)
         sys.exit(2)
