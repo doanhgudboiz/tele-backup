@@ -1,0 +1,12 @@
+[Unit]
+Description=tele-backup: gui file moi len Telegram
+After=network-online.target
+
+[Service]
+# Sua duong dan neu repo khong nam o ~/tele-backup
+ExecStart=/usr/bin/python3 %h/tele-backup/backup.py
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target
