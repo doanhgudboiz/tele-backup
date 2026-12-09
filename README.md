@@ -40,11 +40,13 @@ Tool học trên máy, không gửi nội dung file đi đâu. Nó dựa vào t�
 
 ### 🌐 Phân loại theo nguồn tải
 Bạn thường nhìn **file tải từ đâu** là biết nó thuộc về đâu, và tool cũng làm y như vậy:
-- **Moodle** → 📚 Học tập
+- **Moodle** → 📚 Học tập (thư mục tên kiểu "Học tập", "Cours", "INSA": chọn 1 lần là đủ). Tool nhớ theo **từng môn**:
+  file từ môn "Annales_Maths" bạn xếp vào 📁 Đề toán thì file sau của môn đó tự vào đó, còn môn khác vẫn hỏi.
+  Tên môn/trang có chữ kiểu "Annales", "Interrogations", "Maths" thì nút ⭐ gợi ý luôn thư mục đề thi / toán.
 - **Mỗi nhóm / cuộc trò chuyện** (Messenger, nhóm Facebook, Discord, Telegram Web…): lần đầu bạn xếp file từ nhóm đó
   vào thư mục nào, tool nhớ lại. Lần sau file từ **cùng nhóm** sẽ tự vào đúng chỗ.
 - **Tên nhóm/trang khớp tên thư mục**, ví dụ nhóm "Gia đình nhà mình" hay "Family" → 👨‍👩‍👧 Ảnh gia đình: tự xếp luôn.
-- Nếu bạn từng xếp file từ **3 cuộc trò chuyện khác nhau** cùng một nguồn (vd Messenger) vào cùng 1 thư mục,
+- Nếu bạn từng xếp file từ **3 cuộc trò chuyện / trang khác nhau** cùng một nguồn (vd Messenger, GitHub) vào cùng 1 thư mục,
   thì file từ cuộc trò chuyện mới của nguồn đó cũng tự vào thư mục ấy. Nếu bạn từng xếp vào nhiều chỗ khác nhau,
   tool sẽ hỏi chứ không đoán bừa.
 - Tin nhắn hỏi và caption đều ghi `🌐 Từ: Messenger (cuộc trò chuyện …1234)` hoặc `🌐 Từ: Moodle · Cours…`.

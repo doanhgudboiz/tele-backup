@@ -206,6 +206,47 @@ def _expand_dir(raw: str) -> Path:
     return p
 
 
+def _browser_download_dirs() -> list:
+    """Thư mục Chrome / Edge / Cốc Cốc / Brave đang lưu file tải về (đặt trong Settings của trình duyệt)."""
+    if os.name == "nt":
+        la = os.environ.get("LOCALAPPDATA", "")
+        pats = [f"{la}/Google/Chrome/User Data/*/Preferences", f"{la}/Microsoft/Edge/User Data/*/Preferences",
+                f"{la}/CocCoc/Browser/User Data/*/Preferences",
+                f"{la}/BraveSoftware/Brave-Browser/User Data/*/Preferences"]
+    else:
+        h = str(Path.home())
+        pats = [f"{h}/.config/google-chrome/*/Preferences", f"{h}/.config/chromium/*/Preferences",
+                f"{h}/.config/microsoft-edge/*/Preferences",
+                f"{h}/.config/BraveSoftware/Brave-Browser/*/Preferences"]
+    out = []
+    for f in (f for pat in pats for f in glob.glob(pat)):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                d = (json.load(fh).get("download") or {}).get("default_directory")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(d, str) and d and os.path.isdir(d):
+            out.append(Path(d))
+    return out
+
+
+def _expand_dirs(raw: str) -> list:
+    """Như _expand_dir, nhưng ~/Downloads còn gồm mọi nơi file tải về thật sự rơi vào:
+    thư mục Downloads của Windows (có thể đã dời sang ổ D:), C:\\Users\\<bạn>\\Downloads,
+    và thư mục tải về đặt trong Chrome / Edge / Cốc Cốc / Brave."""
+    first = _expand_dir(raw)
+    out = [first]
+    if re.fullmatch(r"~[/\\]downloads[/\\]?", raw.strip(), re.I):
+        out += [Path.home() / "Downloads"] + _browser_download_dirs()
+    seen, res = set(), []
+    for d in out:
+        k = os.path.normcase(os.path.abspath(str(d)))
+        if k not in seen and (d is first or d.is_dir()):
+            seen.add(k)
+            res.append(d)
+    return res
+
+
 def slugify(name: str) -> str:
     s = name.replace("đ", "d").replace("Đ", "D")
     s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
@@ -225,7 +266,7 @@ def load_config(path: Path) -> Config:
     t, b = cp["telegram"], cp["backup"]
 
     def dirs(key):
-        return list(dict.fromkeys(_expand_dir(d) for d in _lines(b.get(key, fallback=""))))
+        return list(dict.fromkeys(x for d in _lines(b.get(key, fallback="")) for x in _expand_dirs(d)))
 
     library = _expand_dir(b.get("library_dir", fallback="~/TeleBackup"))
     cats = []
@@ -380,8 +421,8 @@ class Telegram:
                                         f"(chat riêng thì bấm Start với bot).")
                 if 400 <= code < 500:
                     raise TelegramError(err)
-            if attempt < tries:
-                log.warning("Gọi Telegram lỗi (%s) — thử lại sau %ds", err, delay)
+            if attempt < tries:      # mạng chập chờn: lần đầu thử lại im lặng, lặp lại mới cảnh báo
+                (log.debug if attempt == 1 else log.warning)("Gọi Telegram lỗi (%s) — thử lại sau %ds", err, delay)
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
         raise NetworkError(err)
@@ -974,14 +1015,14 @@ class Model:
         prob = ex[best] / sum(ex.values())
         return (None if best == self.NONE else best), prob
 
-    def evidence(self, slug, feats) -> bool:
-        """Có đặc trưng nào gần như chỉ thấy ở thư mục này không (để tránh tự xếp bừa)."""
+    def evidence(self, slug, feats, min_count=2) -> bool:
+        """Có đặc trưng nào gần như chỉ thấy ở thư mục này không (để tránh tự xếp / gợi ý bừa)."""
         n = self.docs[slug]
         for f in feats:
             if not f.startswith(("w:", "pat:", "dir:", "ext:", "chat:", "site:", "tw:", "host:")):
                 continue
             c = self.counts[slug][f]
-            if c >= max(2, 0.4 * n):
+            if c >= max(min_count, 0.4 * n):
                 other = sum(self.counts[s][f] for s in self.docs if s != slug)
                 if other <= 0.2 * c:
                     return True
@@ -1015,15 +1056,25 @@ CHAT_RULES = [            # nhận ra từng cuộc trò chuyện / nhóm từ �
 ]
 BRAND_WORDS = {"messenger", "facebook", "zalo", "whatsapp", "telegram", "discord", "gmail", "google drive",
                "moodle", "outlook", "web", "chats", "chat", "tin nhan", "messages", "inbox", "hop thu"}
-SITE_NEED = {"moodle": 1}     # số lần bạn chọn cùng 1 thư mục cho cả trang này thì mới tự xếp (mặc định 3)
+SITE_NEED = {"moodle": 2}     # số môn / nhóm / trang khác nhau bạn xếp cùng 1 thư mục thì mới tự xếp cả trang (mặc định 3)
 CONCEPTS = [   # (từ nhận ra thư mục, từ trong tên nhóm/trang, đủ mạnh để tự xếp?)
     (("gia dinh", "family"), ("gia dinh", "family", "nha minh", "bo me", "ba me", "ho hang"), True),
     (("ban be", "friend"), ("ban be", "friends", "friend", "hoi ban", "bff"), True),
     (("cong viec", "work", "job"), ("cong viec", "work", "team", "du an", "project", "cong ty", "nhom"), False),
+    (("de thi", "nam truoc", "annales", "exam", "kiem tra"),
+     ("annales", "examen", "examens", "exam", "interrogation", "interrogations", "partiel", "partiels",
+      "de thi", "sujet", "sujets", "corrige", "corriges"), False),
+    (("toan", "math", "maths"), ("toan", "math", "maths", "mathematiques", "analyse", "algebre"), False),
     (("hoc", "study", "cours", "school", "insa"), ("moodle", "cours", "hoc tap", "lop", "class", "insa"), False),
 ]
 GENERIC_NAME_WORDS = {"anh", "file", "tai", "lieu", "thu", "muc", "cua", "va", "cac", "photo", "photos",
                       "docs", "my", "tu"}
+
+
+def _is_study_folder(name: str) -> bool:
+    """Thư mục kiểu 'Học tập' / 'Cours' / 'INSA' (đích tự nhiên của file Moodle)."""
+    a = _ascii(name)
+    return any(_has_phrase(a, w) for w in ("hoc", "hoc tap", "study", "studies", "cours", "school", "insa", "etudes"))
 
 
 def _has_phrase(text, phrase):
@@ -1173,6 +1224,10 @@ def describe_source(p: Path, motw: dict, hist):
         if m:
             chat = f"{kind}/{m.group(1)}"
             break
+    if not chat and site == "moodle" and " : " in title:   # 'Annales_Maths : Đề…' → môn Annales_Maths
+        course = _ascii(title.split(" : ", 1)[0]).strip()
+        if course and course not in ("cours", "course"):
+            chat = f"moodle-course/{course[:40]}"
     lbl = label or host or "?"
     if title:
         lbl += f" · {title}"
@@ -1448,6 +1503,7 @@ class Backup:
         now = time.time()
         stats = Counter()
         pending = {}
+        ready = []
         try:
             for root, p, st in iter_files(self.cfg, roots, self.skip_dirs):
                 key = str(p)
@@ -1467,6 +1523,10 @@ class Backup:
                         not self.once and self.pending.get(key) != sig):
                     stats["waiting"] += 1
                     continue
+                ready.append((root, p, st))
+            # file cũ trước, file mới sau → bản tải sau mới bị coi là "bản trùng"
+            for root, p, st in sorted(ready, key=lambda x: x[2].st_mtime_ns):
+                key = str(p)
                 if root.kind == "inbox":
                     result = self.process_inbox(root, p, st)
                 else:
@@ -1592,11 +1652,11 @@ class Backup:
             if scat and self.cfg.auto_sort:
                 self._auto_file(root, p, sha, scat, header=f"🤖 Tự xếp vào {scat.label} — {why}. "
                                 f"Sai thì bấm 🔄 Đổi chỗ\n{src_line(src)}")
-                self.remember_source(src, scat.slug)
                 log.info("Tự xếp (nguồn) %s → %s: %s", p, scat.label, why)
                 return "auto_src"
             # 4) Đoán từ các lần bạn chọn trước
-            cat, prob, sure = self.guess(file_features(root.path, p, st.st_size, src))
+            feats = file_features(root.path, p, st.st_size, src)
+            cat, prob, sure = self.guess(feats)
             if sure:
                 self._auto_file(root, p, sha, cat,
                                 header=f"🤖 Tự xếp vào {cat.label} ({prob:.0%} chắc) — sai thì bấm 🔄 Đổi chỗ"
@@ -1605,7 +1665,7 @@ class Backup:
                 return "auto_ml"
             # 5) Hỏi (kèm gợi ý nếu có)
             hint, _ = self.name_hint(src)
-            suggest = hint or (cat if cat and prob >= 0.5 else None)
+            suggest = hint or (cat if cat and prob >= 0.5 and self.model.evidence(cat.slug, feats, 1) else None)
             self.ask_classify(root, p, st, sha, shown, suggest=suggest, src=src)
             log.info("Đã hỏi cho vào đâu: %s", p)
             return "asked"
@@ -1710,7 +1770,8 @@ class Backup:
     def _relocate(self, q, key, shown, p, st):
         """Chuyển bản backup của câu hỏi q (đang ở topic Cần phân loại) sang topic key."""
         src = (q.chat, q.ids) if q.has_file else None
-        res = self.ensure_backup(key, shown, Path(p), st.st_size, st.st_mtime, q.sha, src)
+        header = src_line(self.state.get_source(q.sha) or None) or None
+        res = self.ensure_backup(key, shown, Path(p), st.st_size, st.st_mtime, q.sha, src, header=header)
         if res:
             self.state.add_blob(q.sha, st.st_size, p, res[2], res[0], res[1])
         return res
@@ -1800,8 +1861,9 @@ class Backup:
 
     def remember_source(self, src, slug, old_slug=None):
         keys = source_keys(src)
-        # nhớ theo cả trang (vd 'Messenger nói chung') thì mỗi cuộc trò chuyện chỉ tính 1 lần
-        chat_key = next((k for k, _, _ in keys if k.startswith("chat:")), None)
+        # nhớ theo cả trang (vd 'Messenger nói chung', 'GitHub') thì mỗi cuộc trò chuyện / mỗi trang chỉ tính 1 lần
+        chat_key = next((k for k, _, _ in keys if k.startswith("chat:")), None) or \
+            next((k for k, _, _ in keys if k.startswith("title:")), None)
         new_chat = chat_key is None or not self.state.map_get(chat_key).get(slug)
         for key, _, replace in keys:
             if old_slug and replace:
@@ -1845,6 +1907,8 @@ class Backup:
             cat = self.cfg.category(slug)
             if slug == Model.NONE or not cat:
                 return None, None
+            if key == "site:moodle" and _is_study_folder(cat.name):
+                need = 1                   # Moodle → thư mục Học tập: chọn 1 lần là đủ
             if n >= need:
                 what = {"chat": "cùng nhóm/cuộc trò chuyện", "title": "cùng trang",
                         "site": "cùng nguồn"}[key.split(":", 1)[0]]
@@ -2083,9 +2147,12 @@ class Backup:
         if not q:
             return "Không tìm thấy câu hỏi này"
         if action == "O":
-            if q.dup_of and os.path.exists(q.dup_of):
-                reveal(Path(q.dup_of))
-                return f"📂 Đã mở chỗ file có sẵn trên máy {HOST}"
+            # file có sẵn có thể đã được xếp sang folder khác → tìm lại theo nội dung
+            others = [p for p in self.state.paths_with_sha(q.sha) if _norm(p) != _norm(q.path)] if q.sha else []
+            for path in [q.dup_of] + others:
+                if path and os.path.exists(path):
+                    reveal(Path(path))
+                    return f"📂 Đã mở chỗ file có sẵn trên máy {HOST}"
             return "File có sẵn không còn ở đó nữa"
         if q.status != "open":
             return "Đã xử lý rồi"
@@ -2637,6 +2704,7 @@ def main():
                  HOST, cfg.scan_interval, len(cfg.categories),
                  " | ".join(f"{r.kind}:{r.path}" for r in bk.roots))
         next_scan = 0.0
+        offline = None       # lúc bắt đầu mất mạng (để chỉ báo 1 lần, khỏi đầy log)
         while True:
             if time.monotonic() >= next_scan:
                 try:
@@ -2649,8 +2717,16 @@ def main():
             wait = max(1, int(next_scan - time.monotonic()))
             try:
                 bk.poll(min(wait, POLL_MAX))
+                if offline is not None:
+                    log.info("Đã kết nối lại Telegram (mất %d phút)", (time.monotonic() - offline) // 60)
+                    offline = None
             except TelegramFatal:
                 raise
+            except NetworkError as e:
+                if offline is None:
+                    offline = time.monotonic()
+                    log.warning("Mất kết nối tới Telegram (%s) — sẽ tự thử lại", e)
+                time.sleep(min(wait, 10))
             except TelegramError as e:
                 log.warning("Không nhận được nút bấm (%s)", e)
                 time.sleep(min(wait, 10))
