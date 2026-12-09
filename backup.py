@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import configparser
 import fnmatch
+import glob
 import hashlib
 import http.client
 import json
@@ -39,9 +40,11 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -80,6 +83,7 @@ STATUS_LABELS = {
     "asked_dup": "báo file đã có trên máy",
     "auto": "tự xếp theo luật auto",
     "auto_ml": "tự xếp nhờ học từ các lần bạn chọn",
+    "auto_src": "tự xếp theo nguồn tải (nhóm chat, Moodle…)",
     "kept": "để nguyên chỗ cũ / chỉ xếp không backup",
     "ignored": "bạn chọn không backup",
     "seen": "đã sửa nhưng không gửi lại",
@@ -130,6 +134,8 @@ class Config:
     auto_sort: bool
     auto_sort_confidence: float
     auto_sort_min_examples: int
+    use_browser_history: bool
+    browser_history_files: list
     scan_interval: int
     settle_seconds: int
     part_mb: float
@@ -260,6 +266,9 @@ def load_config(path: Path) -> Config:
         auto_sort=b.getboolean("auto_sort", fallback=True),
         auto_sort_confidence=min(0.99, max(0.5, b.getfloat("auto_sort_confidence", fallback=0.9))),
         auto_sort_min_examples=max(1, b.getint("auto_sort_min_examples", fallback=5)),
+        use_browser_history=b.getboolean("use_browser_history", fallback=True),
+        browser_history_files=[Path(os.path.expandvars(os.path.expanduser(x)))
+                               for x in _lines(b.get("browser_history_files", fallback=""))],
         scan_interval=max(5, b.getint("scan_interval", fallback=60)),
         settle_seconds=max(0, b.getint("settle_seconds", fallback=30)),
         part_mb=b.getfloat("part_mb", fallback=49),
@@ -469,10 +478,14 @@ class State:
             CREATE TABLE IF NOT EXISTS backlog(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT, slug TEXT, name TEXT, icon TEXT,
                 files TEXT, chat TEXT, thread INTEGER, msg_id INTEGER, created_at TEXT);
+            CREATE TABLE IF NOT EXISTS sources(sha TEXT PRIMARY KEY, src TEXT);
+            CREATE TABLE IF NOT EXISTS source_map(key TEXT, slug TEXT, n INTEGER, PRIMARY KEY(key, slug));
             CREATE INDEX IF NOT EXISTS files_size ON files(size);
             CREATE INDEX IF NOT EXISTS files_sha ON files(sha256);
             CREATE INDEX IF NOT EXISTS questions_sha ON questions(sha, status);
         """)
+        if "src" not in {r[1] for r in self.db.execute("PRAGMA table_info(backlog)")}:
+            self.db.execute("ALTER TABLE backlog ADD COLUMN src TEXT")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(blobs)")}
         if "chat" not in cols:                       # nâng cấp state.db của bản 1
             self.db.execute("ALTER TABLE blobs ADD COLUMN chat TEXT")
@@ -619,6 +632,35 @@ class State:
         cols = ", ".join(f"{k}=?" for k in kw)
         self.db.execute(f"UPDATE backlog SET {cols} WHERE id=?", (*kw.values(), gid))
         self.db.commit()
+
+    def set_group_src(self, gid, src):
+        self.db.execute("UPDATE backlog SET src=? WHERE id=?", (json.dumps(src) if src else None, gid))
+        self.db.commit()
+
+    def group_src(self, gid):
+        r = self.db.execute("SELECT src FROM backlog WHERE id=?", (gid,)).fetchone()
+        return json.loads(r[0]) if r and r[0] else None
+
+    # --- nguồn tải của từng nội dung + trí nhớ "nguồn → thư mục" ---
+    def save_source(self, sha, src):
+        self.db.execute("INSERT OR REPLACE INTO sources VALUES (?,?)", (sha, json.dumps(src or {})))
+        self.db.commit()
+
+    def get_source(self, sha):
+        r = self.db.execute("SELECT src FROM sources WHERE sha=?", (sha,)).fetchone()
+        return json.loads(r[0]) if r else None
+
+    def map_add(self, key, slug):
+        self.db.execute("INSERT INTO source_map VALUES (?,?,1) ON CONFLICT(key, slug) DO UPDATE SET n=n+1",
+                        (key, slug))
+        self.db.commit()
+
+    def map_remove(self, key, slug):
+        self.db.execute("DELETE FROM source_map WHERE key=? AND slug=?", (key, slug))
+        self.db.commit()
+
+    def map_get(self, key) -> dict:
+        return dict(self.db.execute("SELECT slug, n FROM source_map WHERE key=?", (key,)).fetchall())
 
     def open_groups(self):
         return [self.group(r[0]) for r in self.db.execute("SELECT id FROM backlog WHERE status='open'")]
@@ -850,7 +892,7 @@ KEYWORD_PROPOSALS = [
         "impots avis certificat passeport visa titre sejour carte identite payslip bulletin").split()}),
     ("CV & xin việc", "📋", {f"w:{w}" for w in (
         "cv resume lettre motivation cover candidature stage alternance internship entretien").split()}),
-    ("Học tập", "📚", {f"w:{w}" for w in (
+    ("Học tập", "📚", {"site:moodle"} | {f"w:{w}" for w in (
         "cours td tp exam examen exams insa chapitre chapter lecture devoir dm ds ie partiel corrige "
         "correction exercice exercices poly fimi asinsa physique chimie maths math mecanique thermo "
         "thermodynamique algebre analyse informatique rapport compte rendu cr").split()}),
@@ -866,7 +908,7 @@ def _size_bucket(n):
     return "s" if n < 100_000 else "m" if n < 5 * MB else "l" if n < 100 * MB else "xl"
 
 
-def file_features(root, p: Path, size: int) -> list:
+def file_features(root, p: Path, size: int, src=None) -> list:
     """Đặc trưng của 1 file để học / đoán: đuôi, loại, nguồn, kích thước, mẫu tên, từ trong tên."""
     ext = p.suffix.lstrip(".").lower()
     feats = {f"ext:{ext or '-'}", f"kind:{EXT_KIND.get(ext, 'other')}", f"size:{_size_bucket(size)}"}
@@ -887,6 +929,7 @@ def file_features(root, p: Path, size: int) -> list:
                 feats |= {f"dir:{t}" for t in re.split(r"[^a-z0-9]+", _ascii(part)) if len(t) >= 3 and not t.isdigit()}
         except ValueError:
             pass
+    feats |= set(source_features(src))
     return sorted(feats)
 
 
@@ -935,7 +978,7 @@ class Model:
         """Có đặc trưng nào gần như chỉ thấy ở thư mục này không (để tránh tự xếp bừa)."""
         n = self.docs[slug]
         for f in feats:
-            if not f.startswith(("w:", "pat:", "dir:", "ext:")):
+            if not f.startswith(("w:", "pat:", "dir:", "ext:", "chat:", "site:", "tw:", "host:")):
                 continue
             c = self.counts[slug][f]
             if c >= max(2, 0.4 * n):
@@ -943,6 +986,230 @@ class Model:
                 if other <= 0.2 * c:
                     return True
         return False
+
+
+# ─────────────────────────────── nguồn tải ───────────────────────────────
+SITE_RULES = [            # (mẫu trên địa chỉ trang / địa chỉ file, mã, tên hiển thị)
+    (r"moodle", "moodle", "Moodle"),
+    (r"facebook\.com/groups/", "fbgroup", "Nhóm Facebook"),
+    (r"messenger\.com|facebook\.com/messages|fbcdn\.net|fbsbx\.com", "messenger", "Messenger"),
+    (r"zalo|zdn\.vn|zadn\.vn", "zalo", "Zalo"),
+    (r"whatsapp", "whatsapp", "WhatsApp"),
+    (r"telegram|\bt\.me/", "telegram", "Telegram"),
+    (r"discord(app)?\.(com|net|gg)", "discord", "Discord"),
+    (r"mail\.google\.com", "gmail", "Gmail"),
+    (r"drive\.google\.com|docs\.google\.com|drive\.usercontent\.google\.com", "gdrive", "Google Drive"),
+    (r"outlook\.|office365|partage\.|webmail|zimbra|roundcube", "mail", "Email"),
+    (r"teams\.microsoft|sharepoint\.com|onedrive\.live|1drv\.ms", "microsoft", "Teams / OneDrive"),
+    (r"github\.com|githubusercontent\.com", "github", "GitHub"),
+    (r"facebook\.com", "facebook", "Facebook"),
+]
+FOLDER_SITES = [(r"zalo", "zalo", "Zalo (máy tính)"), (r"telegram", "telegram", "Telegram (máy tính)"),
+                (r"whatsapp", "whatsapp", "WhatsApp"), (r"messenger", "messenger", "Messenger")]
+CHAT_RULES = [            # nhận ra từng cuộc trò chuyện / nhóm từ địa chỉ trang
+    (r"(?:messenger\.com|facebook\.com/messages)/(?:e2ee/)?t/(\d+)", "messenger"),
+    (r"facebook\.com/groups/([^/?#]+)", "fbgroup"),
+    (r"discord\.com/channels/(\d+)", "discord"),
+    (r"web\.telegram\.org/[ak]/#(-?\d+)", "telegram"),
+    (r"course/view\.php\?id=(\d+)", "moodle-course"),
+]
+BRAND_WORDS = {"messenger", "facebook", "zalo", "whatsapp", "telegram", "discord", "gmail", "google drive",
+               "moodle", "outlook", "web", "chats", "chat", "tin nhan", "messages", "inbox", "hop thu"}
+SITE_NEED = {"moodle": 1}     # số lần bạn chọn cùng 1 thư mục cho cả trang này thì mới tự xếp (mặc định 3)
+CONCEPTS = [   # (từ nhận ra thư mục, từ trong tên nhóm/trang, đủ mạnh để tự xếp?)
+    (("gia dinh", "family"), ("gia dinh", "family", "nha minh", "bo me", "ba me", "ho hang"), True),
+    (("ban be", "friend"), ("ban be", "friends", "friend", "hoi ban", "bff"), True),
+    (("cong viec", "work", "job"), ("cong viec", "work", "team", "du an", "project", "cong ty", "nhom"), False),
+    (("hoc", "study", "cours", "school", "insa"), ("moodle", "cours", "hoc tap", "lop", "class", "insa"), False),
+]
+GENERIC_NAME_WORDS = {"anh", "file", "tai", "lieu", "thu", "muc", "cua", "va", "cac", "photo", "photos",
+                      "docs", "my", "tu"}
+
+
+def _has_phrase(text, phrase):
+    return re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", text) is not None
+
+
+def _clean_title(title: str) -> str:
+    """'(3) Cours : Thermo | Moodle INSA' → 'Cours : Thermo'."""
+    if not title:
+        return ""
+    t = re.sub(r"^\(\d+\+?\)\s*", "", title.strip())
+    keep = []
+    for part in re.split(r"\s+[|·•–—-]\s+", t):
+        part = part.strip()
+        a = _ascii(part)
+        if not part or a in BRAND_WORDS:
+            continue
+        if len(a.split()) <= 3 and any(_has_phrase(a, w) for w in BRAND_WORDS):
+            continue
+        keep.append(part)
+    return " · ".join(keep)[:60]
+
+
+def read_motw(p: Path) -> dict:
+    """Windows ghi nguồn tải vào luồng phụ Zone.Identifier của file (HostUrl, ReferrerUrl)."""
+    if os.name != "nt":
+        return {}
+    try:
+        with open(str(p) + ":Zone.Identifier", "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return {}
+    out = {}
+    for line in text.splitlines():
+        k, _, v = line.partition("=")
+        if k.strip() in ("HostUrl", "ReferrerUrl") and v.strip():
+            out[k.strip()] = v.strip()
+    return out
+
+
+class SourceIndex:
+    """Lịch sử tải của Chrome / Edge / Cốc Cốc / Brave / Opera: file nào được tải từ trang nào.
+    Chỉ đọc bảng downloads (và tiêu đề của chính trang đã tải), trên máy, không gửi đi đâu."""
+
+    def __init__(self, cfg: Config):
+        self.enabled = cfg.use_browser_history
+        self.extra = [str(x) for x in cfg.browser_history_files]
+        self.map = {}
+        self.mtimes = {}
+        self.checked = -1e9
+
+    def _files(self):
+        pats = []
+        if self.enabled and os.name == "nt":
+            la, ra = os.environ.get("LOCALAPPDATA", ""), os.environ.get("APPDATA", "")
+            pats = [f"{la}/Google/Chrome/User Data/*/History", f"{la}/Microsoft/Edge/User Data/*/History",
+                    f"{la}/CocCoc/Browser/User Data/*/History",
+                    f"{la}/BraveSoftware/Brave-Browser/User Data/*/History",
+                    f"{ra}/Opera Software/Opera Stable/History", f"{ra}/Opera Software/Opera GX Stable/History"]
+        elif self.enabled:
+            h = str(Path.home())
+            pats = [f"{h}/.config/google-chrome/*/History", f"{h}/.config/chromium/*/History",
+                    f"{h}/.config/microsoft-edge/*/History", f"{h}/.config/BraveSoftware/Brave-Browser/*/History",
+                    f"{h}/Library/Application Support/Google/Chrome/*/History"]
+        files = [f for pat in pats for f in glob.glob(pat)] + self.extra
+        return [f for f in files if os.path.isfile(f)]
+
+    def refresh(self, force=False):
+        if not force and time.monotonic() - self.checked < 20:
+            return
+        self.checked = time.monotonic()
+        for f in self._files():
+            try:
+                m = os.stat(f).st_mtime_ns
+            except OSError:
+                continue
+            if self.mtimes.get(f) != m:
+                self.mtimes[f] = m
+                self._load(f)
+
+    def _load(self, f):
+        tmp = None
+        try:      # trình duyệt đang mở thì file bị khoá → đọc trên bản sao
+            fd, tmp = tempfile.mkstemp(suffix=".sqlite")
+            os.close(fd)
+            shutil.copyfile(f, tmp)
+            db = sqlite3.connect(tmp)
+            cols = {r[1] for r in db.execute("PRAGMA table_info(downloads)")}
+            pick = [c if c in cols else "''" for c in ("tab_url", "tab_referrer_url", "referrer", "site_url")]
+            rows = db.execute(f"SELECT id, target_path, {', '.join(pick)} FROM downloads").fetchall()
+            chain = {}
+            for did, url in db.execute("SELECT id, url FROM downloads_url_chains ORDER BY id, chain_index"):
+                chain[did] = url
+            tabs = list({r[2] for r in rows if r[2]})
+            titles = {}
+            for i in range(0, len(tabs), 500):
+                part = tabs[i:i + 500]
+                titles.update(db.execute(f"SELECT url, title FROM urls WHERE url IN ({','.join('?' * len(part))})",
+                                         part).fetchall())
+            db.close()
+            for did, target, tab, tabref, ref, site in rows:
+                if target:
+                    self.map[_norm(target)] = {"tab_url": tab or "", "tab_ref": tabref or "", "referrer": ref or "",
+                                               "url": chain.get(did) or site or "", "title": titles.get(tab) or ""}
+            log.debug("Đọc lịch sử tải %s: %d file", f, len(rows))
+        except (OSError, sqlite3.Error) as e:
+            log.debug("Không đọc được lịch sử tải %s: %s", f, e)
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+    def lookup(self, p: Path):
+        self.refresh()
+        return self.map.get(_norm(p))
+
+
+def describe_source(p: Path, motw: dict, hist):
+    """Gộp thông tin nguồn thành {site, host, chat, title, label}. Không rõ nguồn → None."""
+    hist = hist or {}
+    page = hist.get("tab_url") or hist.get("tab_ref") or motw.get("ReferrerUrl") or hist.get("referrer") or ""
+    url = hist.get("url") or motw.get("HostUrl") or ""
+    title = _clean_title(hist.get("title") or "")
+    site = label = None
+    for text in (page, url):
+        for rx, code, name in SITE_RULES:
+            if text and re.search(rx, text, re.I):
+                site, label = code, name
+                break
+        if site:
+            break
+    if not site:
+        folder = _ascii(str(p.parent))
+        for rx, code, name in FOLDER_SITES:
+            if re.search(rx, folder):
+                site, label = code, name
+                break
+    if not (page or url or site):
+        return None
+    host = (urllib.parse.urlsplit(page or url).hostname or "").lower()
+    host = host[4:] if host.startswith("www.") else host
+    chat = ""
+    for rx, kind in CHAT_RULES:
+        m = re.search(rx, page, re.I)
+        if m:
+            chat = f"{kind}/{m.group(1)}"
+            break
+    lbl = label or host or "?"
+    if title:
+        lbl += f" · {title}"
+    elif chat:
+        lbl += f" (cuộc trò chuyện …{chat.split('/')[-1][-6:]})"
+    return {"site": site or "", "host": host, "chat": chat, "title": title, "label": lbl}
+
+
+def source_features(src) -> list:
+    if not src:
+        return []
+    f = [f"site:{src['site']}"] if src.get("site") else []
+    if src.get("host"):
+        f.append(f"host:{src['host']}")
+    if src.get("chat"):
+        f.append(f"chat:{src['chat']}")
+    f += [f"tw:{t}" for t in re.split(r"[^a-z0-9]+", _ascii(src.get("title", "")))
+          if len(t) >= 2 and t not in STOPWORDS and not t.isdigit()]
+    return f
+
+
+def source_keys(src):
+    """Các 'khoá' để nhớ nguồn → thư mục: (khoá, số lần cần, có thay thế khi bạn sửa không)."""
+    if not src:
+        return []
+    keys = []
+    if src.get("chat"):
+        keys.append((f"chat:{src['chat']}", 1, True))
+    if src.get("title") and len(_ascii(src["title"])) >= 3:
+        keys.append((f"title:{src.get('site', '')}:{_ascii(src['title'])}", 1, True))
+    if src.get("site"):
+        keys.append((f"site:{src['site']}", SITE_NEED.get(src["site"], 3), False))
+    return keys
+
+
+def src_line(src) -> str:
+    return f"🌐 Từ: {src['label']}" if src else ""
 
 
 # ─────────────────────────────── thao tác trên máy ───────────────────────────────
@@ -1111,6 +1378,7 @@ class Backup:
         self.model = Model()
         for slug, feats in state.examples():
             self.model.add(slug, feats)
+        self.sources = SourceIndex(cfg)
         self.router = Router(cfg, state, tg)
         self.once = once
         self.upload_existing = upload_existing
@@ -1292,8 +1560,10 @@ class Backup:
         self.state.add_blob(sha, st.st_size, p, ids, chat, thread)
         self.state.mark(p, st, sha, "uploaded")
         if root.kind == "category" and not was_sorted:     # bạn tự bỏ file vào folder này → học
-            self.learn(root.cat.slug, [f for f in file_features(root.path, p, st.st_size)
+            src = self.source_for(p, sha)
+            self.learn(root.cat.slug, [f for f in file_features(root.path, p, st.st_size, src)
                                        if not f.startswith(("src:", "dir:"))], p)
+            self.remember_source(src, root.cat.slug)
         log.info("Đã gửi %s → %s (%s)", p, self.router.title(root.route), human(st.st_size))
         return "uploaded"
 
@@ -1316,15 +1586,27 @@ class Backup:
                 self._auto_file(root, p, sha, cat)
                 log.info("Tự xếp theo luật auto %s → %s", p, cat.label)
                 return "auto"
-            # 3) Đoán từ các lần bạn chọn trước
-            cat, prob, sure = self.guess(file_features(root.path, p, st.st_size))
+            # 3) Tải từ nguồn đã biết (nhóm chat, Moodle…)?
+            src = self.source_for(p, sha)
+            scat, why = self.source_rule(src)
+            if scat and self.cfg.auto_sort:
+                self._auto_file(root, p, sha, scat, header=f"🤖 Tự xếp vào {scat.label} — {why}. "
+                                f"Sai thì bấm 🔄 Đổi chỗ\n{src_line(src)}")
+                self.remember_source(src, scat.slug)
+                log.info("Tự xếp (nguồn) %s → %s: %s", p, scat.label, why)
+                return "auto_src"
+            # 4) Đoán từ các lần bạn chọn trước
+            cat, prob, sure = self.guess(file_features(root.path, p, st.st_size, src))
             if sure:
                 self._auto_file(root, p, sha, cat,
-                                header=f"🤖 Tự xếp vào {cat.label} ({prob:.0%} chắc) — sai thì bấm 🔄 Đổi chỗ")
+                                header=f"🤖 Tự xếp vào {cat.label} ({prob:.0%} chắc) — sai thì bấm 🔄 Đổi chỗ"
+                                + (f"\n{src_line(src)}" if src else ""))
                 log.info("Tự xếp (học) %s → %s (%.0f%%)", p, cat.label, prob * 100)
                 return "auto_ml"
-            # 4) Hỏi (kèm gợi ý nếu có)
-            self.ask_classify(root, p, st, sha, shown, suggest=cat if cat and prob >= 0.5 else None)
+            # 5) Hỏi (kèm gợi ý nếu có)
+            hint, _ = self.name_hint(src)
+            suggest = hint or (cat if cat and prob >= 0.5 else None)
+            self.ask_classify(root, p, st, sha, shown, suggest=suggest, src=src)
             log.info("Đã hỏi cho vào đâu: %s", p)
             return "asked"
         except NetworkError:
@@ -1450,19 +1732,20 @@ class Backup:
             pass
 
     # ---------- hỏi ----------
-    def ask_classify(self, root, p, st, sha, shown, suggest=None):
+    def ask_classify(self, root, p, st, sha, shown, suggest=None, src=None):
         qid = self.state.new_question("classify", root.path, p, st, sha, shown)
         kb = kb_classify(qid, self.cfg.categories, sha, suggest)
+        header = ASK_HEADER + (f"\n{src_line(src)}" if src else "")
         try:
             blob = self.state.blob(sha)
             if blob or self._too_big(st.st_size):
                 extra = ("☁️ Nội dung này đã có trên Telegram" if blob else
                          f"⚠️ File quá lớn để backup (> {self.cfg.max_file_mb:g} MB) — chỉ sắp xếp trên máy")
-                text = f"{ASK_HEADER}\n📄 {shown}\n💾 {human(st.st_size)} · 🖥 {HOST}\n{extra}"
+                text = f"{header}\n📄 {shown}\n💾 {human(st.st_size)} · 🖥 {HOST}\n{extra}"
                 chat, thread, m = self.router.send("inbox", lambda c, t: self.tg.send_message(text, c, t, kb))
                 self.state.set_question_msgs(qid, chat, thread, [m["message_id"]], m["message_id"], False)
             else:
-                chat, thread, ids = self.upload(shown, p, st, sha, "inbox", header=ASK_HEADER, buttons=kb)
+                chat, thread, ids = self.upload(shown, p, st, sha, "inbox", header=header, buttons=kb)
                 self.state.add_blob(sha, st.st_size, p, ids, chat, thread)
                 self.state.set_question_msgs(qid, chat, thread, ids, ids[-1], True)
         except BaseException:
@@ -1503,6 +1786,73 @@ class Backup:
                     and self.model.docs[best] >= self.cfg.auto_sort_min_examples
                     and self.model.evidence(best, feats))
         return cat, prob, sure
+
+    # ---------- nguồn tải ----------
+    def source_for(self, p: Path, sha=None):
+        if sha:
+            cached = self.state.get_source(sha)
+            if cached is not None:
+                return cached or None
+        src = describe_source(p, read_motw(p), self.sources.lookup(p))
+        if sha:
+            self.state.save_source(sha, src)
+        return src
+
+    def remember_source(self, src, slug, old_slug=None):
+        keys = source_keys(src)
+        # nhớ theo cả trang (vd 'Messenger nói chung') thì mỗi cuộc trò chuyện chỉ tính 1 lần
+        chat_key = next((k for k, _, _ in keys if k.startswith("chat:")), None)
+        new_chat = chat_key is None or not self.state.map_get(chat_key).get(slug)
+        for key, _, replace in keys:
+            if old_slug and replace:
+                self.state.map_remove(key, old_slug)
+            if key.startswith("site:") and not new_chat:
+                continue
+            self.state.map_add(key, slug)
+
+    def name_hint(self, src):
+        """Tên nhóm/trang khớp tên thư mục? Trả về (category, đủ_mạnh_để_tự_xếp)."""
+        if not src:
+            return None, False
+        title = _ascii(src.get("title", ""))
+        weak_text = f"{title} {src.get('site', '')} {_ascii(src.get('host', ''))}"
+        weak = None
+        for c in self.cfg.categories:
+            cname = _ascii(c.name)
+            words = [w for w in re.split(r"[^a-z0-9]+", cname) if len(w) >= 2 and w not in GENERIC_NAME_WORDS]
+            if title and words and all(_has_phrase(title, w) for w in words):
+                return c, True
+            for anchors, terms, strong in CONCEPTS:
+                if not any(_has_phrase(cname, a) for a in anchors):
+                    continue
+                if strong and title and any(_has_phrase(title, t) for t in terms):
+                    return c, True
+                if weak is None and any(_has_phrase(weak_text, t) for t in terms):
+                    weak = c
+        return weak, False
+
+    def source_rule(self, src):
+        """Nguồn này lần trước bạn xếp vào đâu? Trả về (category, lý do) nếu đủ chắc để tự xếp."""
+        if not src:
+            return None, None
+        for key, need, _ in source_keys(src):
+            m = self.state.map_get(key)
+            if not m:
+                continue
+            if len(m) > 1:
+                return None, None          # bạn từng xếp nguồn này vào nhiều chỗ khác nhau → hỏi
+            slug, n = next(iter(m.items()))
+            cat = self.cfg.category(slug)
+            if slug == Model.NONE or not cat:
+                return None, None
+            if n >= need:
+                what = {"chat": "cùng nhóm/cuộc trò chuyện", "title": "cùng trang",
+                        "site": "cùng nguồn"}[key.split(":", 1)[0]]
+                return cat, f"{what} với file bạn từng xếp vào đây"
+        cat, strong = self.name_hint(src)
+        if cat and strong:
+            return cat, f"tên «{src['title']}» khớp với thư mục"
+        return None, None
 
     def _root_of(self, path: Path):
         k = _norm(path)
@@ -1810,9 +2160,13 @@ class Backup:
             self.state.close_question(q.id)
             self._restore_open_kb(q)
             return f"Vẫn ở {label}"
-        feats = file_features(Path(q.root), p, q.size)
+        src = self.state.get_source(q.sha) or None
+        feats = file_features(Path(q.root), p, q.size, src)
+        old_slug = None
         if q.kind == "reclass":
             feats = [f for f in feats if not f.startswith(("src:", "dir:"))]
+            r = self._root_of(p)
+            old_slug = r.cat.slug if r and r.kind == "category" else None
         note, dest = "", None
         if self._same_file(p, q):
             dest = move_into(Path(q.root), p, cat.folder) if cat else p
@@ -1831,6 +2185,7 @@ class Backup:
             self.state.mark(dest, os.stat(dest), q.sha, "uploaded" if cat else "kept")
         self.state.close_question(q.id)
         self.learn(cat.slug if cat else Model.NONE, feats, dest or p)
+        self.remember_source(src, cat.slug if cat else Model.NONE, old_slug)
         return f"✅ Đã xếp vào {label}{note}"
 
     def act_skip(self, q) -> str:
@@ -1844,7 +2199,9 @@ class Backup:
         p = Path(q.path)
         if p.exists():
             self.state.mark(p, os.stat(p), q.sha, "ignored")
-            self.learn(Model.NONE, file_features(Path(q.root), p, q.size), p)
+            src = self.state.get_source(q.sha) or None
+            self.learn(Model.NONE, file_features(Path(q.root), p, q.size, src), p)
+            self.remember_source(src, Model.NONE)
         self.state.close_question(q.id)
         return "🚫 Đã bỏ qua, không backup file này"
 
@@ -1862,7 +2219,8 @@ class Backup:
                     pass
         status = dict(self.state.db.execute("SELECT path, status FROM files").fetchall())
         busy = self.state.open_question_paths()
-        groups, roots_used, n = {}, [], 0
+        groups, roots_used, n, items = {}, [], 0, []
+        self.sources.refresh(force=True)
         for r in self.roots:
             if r.kind != "inbox" or not r.path.is_dir():
                 continue
@@ -1881,18 +2239,38 @@ class Backup:
                 if key not in status or status[key] in ("asking", "ignored", "kept") or key in busy:
                     continue
                 p = Path(e.path)
-                feats = file_features(r.path, p, st.st_size)
-                cat, prob, _ = self.guess(feats)
-                if cat and prob >= 0.7 and self.model.docs[cat.slug] >= 2:
-                    gk, name, icon, slug = ("cat", cat.slug), cat.name, cat.icon, cat.slug
-                else:
-                    name, icon = propose_category(feats)
-                    ex = next((c for c in self.cfg.categories if c.name.casefold() == name.casefold()), None)
-                    gk, slug = (("cat", ex.slug), ex.slug) if ex else (("new", name), None)
-                g = groups.setdefault(gk, {"name": name, "icon": icon, "slug": slug, "files": []})
-                g["files"].append([key, str(r.path), st.st_size])
-                n += 1
+                src = self.source_for(p)
+                items.append((key, r, st.st_size, src, file_features(r.path, p, st.st_size, src)))
             roots_used.append(r.path.name)
+        chat_count = Counter(src["chat"] for *_, src, _ in items if src and src.get("chat"))
+        for key, r, size, src, feats in items:
+            gsrc = None
+            scat, _ = self.source_rule(src)
+            hint, strong = self.name_hint(src)
+            cat, prob, _ = self.guess(feats)
+            if scat or (hint and strong):
+                c = scat or hint
+                gk, name, icon, slug = ("cat", c.slug), c.name, c.icon, c.slug
+            elif (src and src.get("chat") and chat_count[src["chat"]] >= 2
+                  and not src["chat"].startswith("moodle")):
+                # nhiều file từ cùng 1 nhóm/cuộc trò chuyện → 1 nhóm riêng, bạn đặt tên thư mục
+                gk, icon, slug = ("chat", src["chat"]), "💬", None
+                name = NAME_BAD.sub(" ", src.get("title") or "").strip()[:40] or \
+                    f"{src['label'].split(' (')[0]} {src['chat'].split('/')[-1][-4:]}"
+                gsrc = src
+            elif cat and prob >= 0.7 and self.model.docs[cat.slug] >= 2:
+                gk, name, icon, slug = ("cat", cat.slug), cat.name, cat.icon, cat.slug
+            else:
+                name, icon = propose_category(feats)
+                ex = next((c for c in self.cfg.categories if c.name.casefold() == name.casefold()), None)
+                if not ex and hint:
+                    ex = hint
+                gk, slug = (("cat", ex.slug), ex.slug) if ex else (("new", name), None)
+                if ex:
+                    name, icon = ex.name, ex.icon
+            g = groups.setdefault(gk, {"name": name, "icon": icon, "slug": slug, "files": [], "src": gsrc})
+            g["files"].append([key, str(r.path), size])
+            n += 1
         if not n:
             return "🧹 Không có file cũ nào cần xếp trong " + (", ".join(roots_used) or "inbox")
         small = [k for k, g in groups.items() if k[0] == "new" and len(g["files"]) < 3]
@@ -1908,6 +2286,8 @@ class Backup:
             "✏️ đổi tên thư mục mới, ⏭ bỏ qua. Mỗi lần bạn xếp, tool học thêm để sau tự xếp file mới.", c, t))
         for g in order:
             gid = self.state.new_group(g)
+            if g.get("src"):
+                self.state.set_group_src(gid, g["src"])
             chat, thread, m = self.router.send("inbox", lambda c, t: self.tg.send_message(
                 self._group_text(self.state.group(gid)), c, t, kb_group(gid)))
             self.state.update_group(gid, chat=str(chat), thread=thread, msg_id=m["message_id"])
@@ -1921,6 +2301,9 @@ class Backup:
         more = f" (+{len(files) - 6})" if len(files) > 6 else ""
         cat = self.cfg.category(g.slug) if g.slug else None
         target = f"➡️ {cat.label} (thư mục đã có)" if cat else f"🆕 {g.icon} {g.name} (sẽ tạo mới)"
+        gsrc = self.state.group_src(g.id)
+        if gsrc:
+            target = f"💬 Cùng nhóm / cuộc trò chuyện: {gsrc['label']}\n{target}"
         tip = ""
         if g.name == "File cài đặt" and not cat:
             tip = "\n💡 File cài đặt thường không cần backup → nên chọn 📁 Chỉ xếp hoặc ⏭ Bỏ qua"
@@ -2000,12 +2383,14 @@ class Backup:
                 if os.stat(p).st_size != size:
                     skipped += 1
                     continue
-                feats = file_features(rootp, p, size)
+                src = self.source_for(p)
+                feats = file_features(rootp, p, size, src)
                 dest = move_into(rootp, p, cat.folder)
             except OSError:
                 skipped += 1
                 continue
             self.state.forget(p)
+            self.remember_source(src, cat.slug)
             if backup:     # mtime -1: lượt quét sau sẽ upload; 'sorted' để không học lại lần nữa
                 self.state.db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?)",
                                       (str(dest), size, -1, None, "sorted", _now()))
@@ -2160,6 +2545,9 @@ def cmd_status(state: State):
     print(f"Đang chờ bạn bấm nút: {state.open_questions()} file")
     for status, cnt in state.db.execute("SELECT status, COUNT(*) FROM files GROUP BY status ORDER BY 2 DESC"):
         print(f"  • {STATUS_LABELS.get(status, status)}: {cnt}")
+    nsrc = state.db.execute("SELECT COUNT(DISTINCT key) FROM source_map").fetchone()[0]
+    if nsrc:
+        print(f"Đã nhớ {nsrc} nguồn tải (nhóm chat, trang, Moodle…) → thư mục")
     learned = state.db.execute("SELECT slug, COUNT(*) FROM examples GROUP BY slug ORDER BY 2 DESC").fetchall()
     if learned:
         print("Đã học từ các lần bạn chọn: " + ", ".join(

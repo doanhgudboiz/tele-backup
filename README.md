@@ -38,6 +38,30 @@ Tool học trên máy, không gửi nội dung file đi đâu. Nó dựa vào t�
 - Mọi file đã backup đều có nút **🔄 Đổi chỗ**: tool xếp sai thì bấm vào, chọn thư mục khác, file trên máy và
   bản backup cùng được chuyển sang. Tool học luôn từ lần sửa đó.
 
+### 🌐 Phân loại theo nguồn tải
+Bạn thường nhìn **file tải từ đâu** là biết nó thuộc về đâu, và tool cũng làm y như vậy:
+- **Moodle** → 📚 Học tập
+- **Mỗi nhóm / cuộc trò chuyện** (Messenger, nhóm Facebook, Discord, Telegram Web…): lần đầu bạn xếp file từ nhóm đó
+  vào thư mục nào, tool nhớ lại. Lần sau file từ **cùng nhóm** sẽ tự vào đúng chỗ.
+- **Tên nhóm/trang khớp tên thư mục**, ví dụ nhóm "Gia đình nhà mình" hay "Family" → 👨‍👩‍👧 Ảnh gia đình: tự xếp luôn.
+- Nếu bạn từng xếp file từ **3 cuộc trò chuyện khác nhau** cùng một nguồn (vd Messenger) vào cùng 1 thư mục,
+  thì file từ cuộc trò chuyện mới của nguồn đó cũng tự vào thư mục ấy. Nếu bạn từng xếp vào nhiều chỗ khác nhau,
+  tool sẽ hỏi chứ không đoán bừa.
+- Tin nhắn hỏi và caption đều ghi `🌐 Từ: Messenger (cuộc trò chuyện …1234)` hoặc `🌐 Từ: Moodle · Cours…`.
+  File tự xếp có ghi lý do, ví dụ `🤖 Tự xếp vào 🎉 Ảnh bạn bè — cùng nhóm/cuộc trò chuyện…`.
+
+Tool lấy nguồn từ đâu:
+1. **Dấu nguồn Windows gắn vào file tải bằng trình duyệt** (Zone.Identifier): địa chỉ file và trang tải.
+2. **Lịch sử tải của Chrome / Edge / Cốc Cốc / Brave / Opera**: trang nào đã bấm tải, kèm tiêu đề trang
+   (tên nhóm Facebook, tên khoá học Moodle…). Tool chỉ đọc mục "Đã tải xuống", đọc trên máy, không gửi đi đâu.
+   Muốn tắt thì đặt `use_browser_history = no`.
+3. **Thư mục của app**: Zalo PC lưu file vào `Documents\Zalo Received Files`, Telegram Desktop lưu vào
+   `Downloads\Telegram Desktop`. Hai app này không ghi lại file đến từ nhóm nào, nên tool chỉ biết "từ Zalo"
+   hay "từ Telegram". Tải qua bản web (chat.zalo.me, web.telegram.org) bằng Chrome thì tool biết rõ hơn.
+
+Thư mục nhóm Messenger mới chưa có tên thì `/sort` đặt tạm là "Messenger 1234". Bấm ✏️ Đổi tên hoặc
+↪️ Thư mục khác để đặt đúng tên.
+
 ### Dọn file cũ: `/sort`
 Gõ `/sort` trên Telegram (hoặc `python backup.py --sort` trên máy). Tool quét các file **nằm ngay trong**
 Downloads/Desktop rồi gom thành nhóm, mỗi nhóm kèm một thư mục đề xuất. Thư mục con như project hay folder giải nén
